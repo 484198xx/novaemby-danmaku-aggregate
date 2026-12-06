@@ -263,7 +263,7 @@ func (p *plugin) diagnosticProbe(_ *sdk.Host, r *sdk.Request) *sdk.Response {
 		return finishProbe(ctx, requestID, input.SourceOrdinal, "unmatched", "该源没有匹配到作品或分集。", 0, start)
 	}
 	trace(ctx, "probe.matched", "源已匹配到分集，正在读取弹幕", "sourceOrdinal", input.SourceOrdinal, "elapsedMs", time.Since(start).Milliseconds())
-	comments, err := p.client.comments(ctx, upstream, id)
+	comments, err := p.client.comments(ctx, upstream, id, input.SourceOrdinal)
 	if err != nil {
 		return finishProbe(ctx, requestID, input.SourceOrdinal, "error", "弹幕读取失败。"+err.Error(), 0, start)
 	}

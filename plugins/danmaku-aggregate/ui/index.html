@@ -43,20 +43,44 @@
 
     <section id="interface-gaps" aria-labelledby="interface-gaps-title"></section>
 
-    <details class="log-section section-disclosure" id="request-logs">
-      <summary>请求日志 <span id="entries-total" class="detail-status"></span></summary>
-      <div class="log-header">
-        <div class="log-actions">
-          <label class="visually-hidden" for="log-filter">定位一条活动</label>
-          <select id="log-filter" disabled><option value="">全部活动</option></select>
-          <button type="button" id="copy" disabled>复制日志</button>
+    <section class="log-section" id="request-logs" aria-labelledby="log-title">
+      <header class="log-header">
+        <div class="log-heading">
+          <h2 id="log-title">请求日志</h2>
+          <span id="entries-total" class="detail-status"></span>
         </div>
-      </div>
+        <button type="button" id="copy" class="log-copy" disabled>复制日志</button>
+      </header>
       <p id="load-error" class="notice" role="alert" hidden></p>
       <p id="copy-status" class="visually-hidden" aria-live="polite"></p>
       <p id="empty" class="empty" hidden>还没有可显示的记录。</p>
-      <ul id="entries" class="entries" aria-label="按用户分组的请求日志"></ul>
-    </details>
+      <div id="log-startup" class="log-startup" hidden></div>
+      <div id="log-workspace" class="log-workspace" data-view="list" hidden>
+        <nav class="log-people" aria-labelledby="log-people-title">
+          <h3 class="log-pane-label" id="log-people-title">用户</h3>
+          <div class="log-user-picker">
+            <span id="log-active-avatar" aria-hidden="true"></span>
+            <select id="log-user-select" aria-labelledby="log-people-title"></select>
+          </div>
+          <ul id="log-users" class="log-user-list"></ul>
+        </nav>
+        <section class="log-history" aria-labelledby="log-history-title">
+          <h3 class="log-pane-label" id="log-history-title">活动</h3>
+          <div id="history-controls" class="log-history-controls" hidden>
+            <input id="history-search" type="search" aria-label="搜索片名或请求编号" placeholder="片名或 #编号">
+            <label class="log-issue-filter"><input id="history-issues" type="checkbox">仅异常</label>
+          </div>
+          <ul id="entries" class="log-activity-list"></ul>
+          <p id="history-empty" class="log-history-empty" hidden>没有符合条件的活动</p>
+          <footer id="history-pages" class="log-history-pages" hidden>
+            <button id="history-prev" type="button">上一页</button>
+            <output id="history-position" aria-live="polite"></output>
+            <button id="history-next" type="button">下一页</button>
+          </footer>
+        </section>
+        <article id="log-detail" class="log-detail" aria-labelledby="log-detail-title"></article>
+      </div>
+    </section>
   </main>
 </body>
 </html>

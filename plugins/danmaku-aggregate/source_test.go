@@ -1,6 +1,7 @@
 package main
 
 import (
+	"compress/gzip"
 	"context"
 	"encoding/json"
 	"errors"
@@ -117,7 +118,7 @@ func TestSourceClientDandanplayEndpoints(t *testing.T) {
 	if strings.Contains(fmt.Sprint(episodes), "credential") {
 		t.Fatalf("unexpected upstream episode URL: %v", episodes)
 	}
-	comments, err := client.comments(ctx, configured, 21)
+	comments, err := client.comments(ctx, configured, 21, 1)
 	if err != nil || len(comments) != 2 ||
 		comments[0] != (comment{Time: 3.25, Mode: 5, Color: 0xffffff, Text: "顶部"}) ||
 		comments[1] != (comment{Time: 4, Mode: 4, Color: 0, Text: "底部"}) {
@@ -131,7 +132,16 @@ func TestSourceClientXMLAndResponseLimit(t *testing.T) {
 		case "/api/v2/comment/3":
 			fmt.Fprint(w, `<?xml version="1.0"?><i><d p="22.5,1,25,255,0,0,0,0">XML &amp; 弹幕</d></i>`)
 		case "/api/v2/comment/4":
-			fmt.Fprint(w, strings.Repeat("x", maxUpstreamBody+1))
+			fmt.Fprint(w, strings.Repeat("x", maxUpstreamCommentBody+1))
+		case "/api/v2/comment/5":
+			w.Header().Set("Content-Encoding", "gzip")
+			compressed := gzip.NewWriter(w)
+			// Some APIs attach large provider metadata to a valid comment list.
+			fmt.Fprint(compressed, `{"success":true,"comments":[{"p":"12.5,1,255","m":"Large response","metadata":"`,
+				strings.Repeat("x", 5<<20), `"}]}`)
+			if err := compressed.Close(); err != nil {
+				t.Error(err)
+			}
 		default:
 			http.NotFound(w, r)
 		}
@@ -140,23 +150,80 @@ func TestSourceClientXMLAndResponseLimit(t *testing.T) {
 
 	client := sourceClient{client: server.Client()}
 	configured := source{Name: "测试", URL: server.URL}
-	comments, err := client.comments(context.Background(), configured, 3)
+	comments, err := client.comments(context.Background(), configured, 3, 1)
 	if err != nil || len(comments) != 1 || comments[0] != (comment{Time: 22.5, Mode: 1, Color: 255, Text: "XML & 弹幕"}) {
 		t.Fatalf("XML comments returned %v, %v", comments, err)
 	}
-	if _, err := client.comments(context.Background(), configured, 4); err == nil || !strings.Contains(err.Error(), "超过大小限制") {
+	_, err = client.comments(t.Context(), configured, 4, 1)
+	var oversized upstreamBodyTooLarge
+	if !errors.As(err, &oversized) || oversized.limit != maxUpstreamCommentBody || !strings.Contains(compatErrorReason(err), "16 MiB") {
 		t.Fatalf("oversized response returned %v", err)
+	}
+	comments, err = client.comments(t.Context(), configured, 5, 1)
+	if err != nil || len(comments) != 1 || comments[0] != (comment{Time: 12.5, Mode: 1, Color: 255, Text: "Large response"}) {
+		t.Fatalf("large JSON response returned %v, %v", comments, err)
 	}
 }
 
-func TestDecodedCommentLimits(t *testing.T) {
-	tooMany := `[` + strings.Repeat(`{"p":"1,1,255","m":"x"},`, maxUpstreamComments) + `{"p":"1,1,255","m":"x"}]`
-	if _, err := decodeJSONComments([]byte(tooMany)); err == nil {
-		t.Fatal("expected a limit on accepted comment count")
+func TestDenseJSONKeepsCommentsThroughoutTheEpisode(t *testing.T) {
+	var payload strings.Builder
+	payload.WriteByte('[')
+	count := maxUpstreamComments + 100
+	for i := range count {
+		if i > 0 {
+			payload.WriteByte(',')
+		}
+		fmt.Fprintf(&payload, `{"p":"%d,1,255","m":"弹幕"}`, i)
 	}
-	tooLong := `<i><d p="1,1,25,255">` + strings.Repeat("x", maxUpstreamCommentText+1) + `</d></i>`
-	if _, err := decodeXMLComments([]byte(tooLong)); err == nil {
-		t.Fatal("expected a limit on total comment text")
+	payload.WriteByte(']')
+	var collector commentCollector
+	var log diagnosticLog
+	ctx := log.start(t.Context())
+	if err := decodeJSONComments(ctx, []byte(payload.String()), &collector); err != nil {
+		t.Fatal(err)
+	}
+	items := collector.result(ctx, 2)
+	if len(items) < count/3 || len(items) > maxUpstreamComments ||
+		items[0].Time > 10 || items[len(items)-1].Time < float64(count-10) {
+		t.Fatalf("sample does not span the input, retained %d out of %d", len(items), count)
+	}
+	records := log.snapshot()
+	if len(records) != 1 || records[0].Event != "source.comments.sampled" ||
+		records[0].Fields["sourceOrdinal"] != 2 || records[0].Fields["upstreamCommentCount"] != count ||
+		records[0].Fields["commentCount"] != len(items) {
+		t.Fatalf("unexpected sampling trace: %+v", records)
+	}
+	if err := decodeJSONComments(ctx, []byte(payload.String()+"{}"), new(commentCollector)); err == nil {
+		t.Fatal("expected malformed trailing JSON to fail even after reaching the sample limit")
+	}
+}
+
+func TestDenseXMLKeepsTextWithinBudgetAndSkipsOversizedEntry(t *testing.T) {
+	var payload strings.Builder
+	payload.WriteString(`<i><d p="0,1,25,255">`)
+	payload.WriteString(strings.Repeat("x", maxUpstreamCommentText+1))
+	payload.WriteString(`</d>`)
+	text := strings.Repeat("文", 35)
+	count := maxUpstreamCommentText/len(text) + 100
+	for i := range count {
+		fmt.Fprintf(&payload, `<d p="%d,1,25,255">%s</d>`, i+1, text)
+	}
+	payload.WriteString(`</i>`)
+	var collector commentCollector
+	if err := decodeXMLComments(t.Context(), []byte(payload.String()), &collector); err != nil {
+		t.Fatal(err)
+	}
+	items := collector.result(t.Context(), 1)
+	total := 0
+	for _, item := range items {
+		if item.Text != text {
+			t.Fatalf("unexpected retained text of %d bytes", len(item.Text))
+		}
+		total += len(item.Text)
+	}
+	if len(items) < count/3 || len(items) > maxUpstreamComments || total > maxUpstreamCommentText ||
+		items[0].Time > 10 || items[len(items)-1].Time < float64(count-10) {
+		t.Fatalf("sample retained %d out of %d comments, %d text bytes", len(items), count, total)
 	}
 }
 
@@ -249,7 +316,7 @@ func TestSourceClientSlowResponse(t *testing.T) {
 			httpClient.Timeout = 250 * time.Millisecond
 			client := sourceClient{client: httpClient}
 			configured := source{URL: server.URL + "/" + secret + "?token=" + secret}
-			_, err := client.comments(context.Background(), configured, 1)
+			_, err := client.comments(context.Background(), configured, 1, 1)
 			assertUpstreamTimeout(t, err, test.phase, secret)
 		})
 	}
@@ -263,13 +330,13 @@ func TestSourceClientKeepsSafeFailures(t *testing.T) {
 	defer server.Close()
 	client := sourceClient{client: server.Client()}
 	configured := source{URL: server.URL + "/" + secret + "?token=" + secret}
-	_, err := client.comments(context.Background(), configured, 1)
+	_, err := client.comments(context.Background(), configured, 1, 1)
 	if err == nil || err.Error() != "上游弹幕接口返回 HTTP 429" {
 		t.Fatalf("unexpected HTTP error: %v", err)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	_, err = client.comments(ctx, configured, 1)
+	_, err = client.comments(ctx, configured, 1, 1)
 	if err != context.Canceled {
 		t.Fatalf("unexpected cancellation: %v", err)
 	}
@@ -280,7 +347,7 @@ func TestSourceClientKeepsSafeFailures(t *testing.T) {
 	}
 	defer transport.CloseIdleConnections()
 	client = sourceClient{client: &http.Client{Transport: transport}}
-	_, err = client.comments(context.Background(), configured, 1)
+	_, err = client.comments(context.Background(), configured, 1, 1)
 	if err == nil || err.Error() != "无法连接上游弹幕接口" {
 		t.Fatalf("unexpected network error: %v", err)
 	}

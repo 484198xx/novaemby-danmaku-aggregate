@@ -494,6 +494,10 @@ func compatErrorReason(err error) string {
 	if errors.As(err, &timeout) {
 		return timeout.Error()
 	}
+	var oversized upstreamBodyTooLarge
+	if errors.As(err, &oversized) {
+		return oversized.Error()
+	}
 	switch {
 	case errors.Is(err, context.DeadlineExceeded):
 		return "查询超时"
@@ -503,9 +507,9 @@ func compatErrorReason(err error) string {
 	message := err.Error()
 	switch message {
 	case "无法连接上游弹幕接口", "连接上游弹幕接口超时", "无法解析上游弹幕源域名", "上游弹幕源的 HTTPS 证书校验失败",
-		"无法读取上游弹幕响应", "上游弹幕响应超过大小限制",
+		"无法读取上游弹幕响应",
 		"上游返回的 JSON 无法读取", "上游接口没有返回作品详情", "上游没有返回弹幕数据",
-		"上游返回的弹幕 JSON 无法读取", "上游没有返回可读取的弹幕列表", "上游弹幕超过条数或文本大小限制",
+		"上游返回的弹幕 JSON 无法读取", "上游没有返回可读取的弹幕列表",
 		"上游返回的弹幕 XML 无法读取", "弹幕接口地址无法解析", "无法创建上游弹幕请求":
 		return message
 	}
