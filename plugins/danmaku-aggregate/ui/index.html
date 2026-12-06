@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>弹幕播放诊断</title>
+  <link rel="stylesheet" href="./diagnostics.css">
+  <link rel="stylesheet" href="./sources.css">
+  <link rel="stylesheet" href="./gaps.css">
+  <script src="./gaps.js" defer></script>
+  <script src="./diagnostics.js" defer></script>
+  <script src="./sources.js" defer></script>
+</head>
+<body>
+  <main>
+    <h1 class="page-title">弹幕播放诊断</h1>
+
+    <section id="source-manager" aria-labelledby="source-manager-title"></section>
+
+    <details class="probe section-disclosure" id="source-probe">
+      <summary>单源测试</summary>
+      <form id="probe-form">
+        <label>弹幕源
+          <select id="probe-source" required disabled><option value="">等待加载</option></select>
+        </label>
+        <label>片名或文件名
+          <input id="probe-title-input" maxlength="180" placeholder="例如 作品名 S01E02" required>
+        </label>
+        <button class="primary" id="probe-run" disabled>测试弹幕源</button>
+      </form>
+      <div class="probe-feedback">
+        <p id="probe-result" class="probe-result" role="status" hidden></p>
+        <button id="probe-log" type="button" hidden>查看本次日志</button>
+      </div>
+    </details>
+
+    <details class="player-help section-disclosure">
+      <summary>播放器手动接入 <span id="api-status" class="detail-status"></span></summary>
+      <p>Hills 等直连播放器通过 NovaEmby 取弹幕。Yamby 等使用「自定义弹幕 API」时，请先在「插件设置」填写手动接入密钥，再把下面的聚合地址填进播放器。</p>
+      <code>https://你的-NovaEmby-地址/api/danmu-source/你的接入密钥</code>
+    </details>
+
+    <section id="interface-gaps" aria-labelledby="interface-gaps-title"></section>
+
+    <details class="log-section section-disclosure" id="request-logs">
+      <summary>请求日志 <span id="entries-total" class="detail-status"></span></summary>
+      <div class="log-header">
+        <div class="log-actions">
+          <label class="visually-hidden" for="log-filter">定位一条活动</label>
+          <select id="log-filter" disabled><option value="">全部活动</option></select>
+          <button type="button" id="copy" disabled>复制日志</button>
+        </div>
+      </div>
+      <p id="load-error" class="notice" role="alert" hidden></p>
+      <p id="copy-status" class="visually-hidden" aria-live="polite"></p>
+      <p id="empty" class="empty" hidden>还没有可显示的记录。</p>
+      <ul id="entries" class="entries" aria-label="按用户分组的请求日志"></ul>
+    </details>
+  </main>
+</body>
+</html>
