@@ -20,13 +20,13 @@ import (
 )
 
 const (
-	maxSources             = 8
+	maxSources               = 8
 	defaultSourceConcurrency = 4
 	maxSourceConcurrency     = 8
-	maxUpstreamBody        = 4 << 20
-	maxUpstreamMetadata    = 256 << 10
-	maxUpstreamComments    = 25000
-	maxUpstreamCommentText = 1 << 20
+	maxUpstreamCommentBody   = 16 << 20
+	maxUpstreamMetadata      = 256 << 10
+	maxUpstreamComments      = 25000
+	maxUpstreamCommentText   = 1 << 20
 )
 
 type source struct {
@@ -389,8 +389,8 @@ type upstreamComment struct {
 	Text  string       `json:"text"`
 }
 
-func (c sourceClient) comments(ctx context.Context, s source, id int64) ([]comment, error) {
-	body, err := c.fetch(ctx, s, "/comment/"+strconv.FormatInt(id, 10), url.Values{"format": {"json"}}, nil, maxUpstreamBody)
+func (c sourceClient) comments(ctx context.Context, s source, id int64, ordinal int) ([]comment, error) {
+	body, err := c.fetch(ctx, s, "/comment/"+strconv.FormatInt(id, 10), url.Values{"format": {"json"}}, nil, maxUpstreamCommentBody)
 	if err != nil {
 		return nil, err
 	}
@@ -398,86 +398,141 @@ func (c sourceClient) comments(ctx context.Context, s source, id int64) ([]comme
 	if len(body) == 0 {
 		return nil, errors.New("上游没有返回弹幕数据")
 	}
+	var collector commentCollector
 	if body[0] == '<' {
-		return decodeXMLComments(body)
+		err = decodeXMLComments(ctx, body, &collector)
+	} else {
+		if body[0] != '[' {
+			var envelope struct {
+				upstreamResult
+				Comments json.RawMessage `json:"comments"`
+			}
+			if err := json.Unmarshal(body, &envelope); err != nil {
+				return nil, errors.New("上游返回的弹幕 JSON 无法读取")
+			}
+			if err := envelope.check(); err != nil {
+				return nil, err
+			}
+			if len(envelope.Comments) == 0 {
+				return nil, errors.New("上游没有返回可读取的弹幕列表")
+			}
+			body = envelope.Comments
+		}
+		err = decodeJSONComments(ctx, body, &collector)
 	}
-	if body[0] != '[' {
-		var envelope struct {
-			upstreamResult
-			Comments json.RawMessage `json:"comments"`
-		}
-		if err := json.Unmarshal(body, &envelope); err != nil {
-			return nil, errors.New("上游返回的弹幕 JSON 无法读取")
-		}
-		if err := envelope.check(); err != nil {
-			return nil, err
-		}
-		if len(envelope.Comments) == 0 {
-			return nil, errors.New("上游没有返回可读取的弹幕列表")
-		}
-		body = envelope.Comments
+	if err != nil {
+		return nil, err
 	}
-	return decodeJSONComments(body)
+	return collector.result(ctx, ordinal), nil
 }
 
 type commentCollector struct {
-	items     []comment
-	textBytes int
+	items       []comment
+	ranks       []uint64
+	received    int
+	textBytes   int
+	sampleShift uint
+	shortest    comment
 }
 
-func (b *commentCollector) add(item upstreamComment) error {
-	parsed, ok := item.comment()
+func (b *commentCollector) add(item upstreamComment) {
+	entry, ok := item.comment()
 	if !ok {
-		return nil
+		return
 	}
-	b.textBytes += len(parsed.Text)
-	if len(b.items) >= maxUpstreamComments || b.textBytes > maxUpstreamCommentText {
-		return errors.New("上游弹幕超过条数或文本大小限制")
+	b.received++
+	size := len(entry.Text)
+	if size > maxUpstreamCommentText {
+		return
 	}
-	b.items = append(b.items, parsed)
-	return nil
+	if b.shortest.Text == "" || size < len(b.shortest.Text) {
+		b.shortest = entry
+	}
+
+	// Multiplication by the golden-ratio constant spreads consecutive input
+	// positions across the rank range. Lowering the cutoff thins the entire
+	// list instead of omitting the rest of the episode after the limit is hit.
+	rank := uint64(b.received) * 0x9e3779b97f4a7c15
+	for b.includes(rank) {
+		if len(b.items) < maxUpstreamComments && b.textBytes+size <= maxUpstreamCommentText {
+			b.items = append(b.items, entry)
+			b.ranks = append(b.ranks, rank)
+			b.textBytes += size
+			return
+		}
+		b.sampleShift++
+		items, ranks := b.items[:0], b.ranks[:0]
+		for index, existing := range b.items {
+			if b.includes(b.ranks[index]) {
+				items = append(items, existing)
+				ranks = append(ranks, b.ranks[index])
+			} else {
+				b.textBytes -= len(existing.Text)
+			}
+		}
+		clear(b.items[len(items):])
+		b.items, b.ranks = items, ranks
+	}
 }
 
-func decodeJSONComments(body []byte) ([]comment, error) {
+func (b *commentCollector) includes(rank uint64) bool {
+	return rank>>(64-b.sampleShift) == 0
+}
+
+func (b *commentCollector) result(ctx context.Context, ordinal int) []comment {
+	items := b.items
+	if len(items) == 0 && b.shortest.Text != "" {
+		items = []comment{b.shortest}
+	}
+	if b.received > len(items) {
+		trace(ctx, "source.comments.sampled", "弹幕超过解析上限，已保留限额内的弹幕",
+			"sourceOrdinal", ordinal, "upstreamCommentCount", b.received, "commentCount", len(items))
+	}
+	return items
+}
+
+func decodeJSONComments(ctx context.Context, body []byte, collector *commentCollector) error {
 	if bytes.Equal(body, []byte("null")) {
-		return nil, nil
+		return nil
 	}
 	decoder := json.NewDecoder(bytes.NewReader(body))
 	invalid := errors.New("上游返回的弹幕 JSON 无法读取")
 	if token, err := decoder.Token(); err != nil || token != json.Delim('[') {
-		return nil, invalid
+		return invalid
 	}
-	var collector commentCollector
 	for decoder.More() {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		var item upstreamComment
 		if err := decoder.Decode(&item); err != nil {
-			return nil, invalid
+			return invalid
 		}
-		if err := collector.add(item); err != nil {
-			return nil, err
-		}
+		collector.add(item)
 	}
 	if token, err := decoder.Token(); err != nil || token != json.Delim(']') {
-		return nil, invalid
+		return invalid
 	}
 	if _, err := decoder.Token(); err != io.EOF {
-		return nil, invalid
+		return invalid
 	}
-	return collector.items, nil
+	return ctx.Err()
 }
 
-func decodeXMLComments(body []byte) ([]comment, error) {
+func decodeXMLComments(ctx context.Context, body []byte, collector *commentCollector) error {
 	decoder := xml.NewDecoder(bytes.NewReader(body))
 	invalid := errors.New("上游返回的弹幕 XML 无法读取")
-	var collector commentCollector
 	var seenRoot bool
 	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		token, err := decoder.Token()
 		if err == io.EOF && seenRoot {
-			return collector.items, nil
+			return nil
 		}
 		if err != nil {
-			return nil, invalid
+			return invalid
 		}
 		start, ok := token.(xml.StartElement)
 		if !ok {
@@ -485,7 +540,7 @@ func decodeXMLComments(body []byte) ([]comment, error) {
 		}
 		if !seenRoot {
 			if start.Name.Local != "i" {
-				return nil, invalid
+				return invalid
 			}
 			seenRoot = true
 			continue
@@ -498,18 +553,16 @@ func decodeXMLComments(body []byte) ([]comment, error) {
 			M string `xml:",chardata"`
 		}
 		if err := decoder.DecodeElement(&item, &start); err != nil {
-			return nil, invalid
+			return invalid
 		}
 		fields := strings.SplitN(item.P, ",", 5)
 		if len(fields) < 4 {
 			continue
 		}
-		if err := collector.add(upstreamComment{
+		collector.add(upstreamComment{
 			Time: numberField(fields[0]), Mode: numberField(fields[1]),
 			Color: numberField(fields[3]), Text: item.M,
-		}); err != nil {
-			return nil, err
-		}
+		})
 	}
 }
 
@@ -636,9 +689,20 @@ func (c sourceClient) fetch(ctx context.Context, s source, endpoint string, quer
 		return nil, errors.New("无法读取上游弹幕响应")
 	}
 	if int64(len(data)) > limit {
-		return nil, errors.New("上游弹幕响应超过大小限制")
+		return nil, upstreamBodyTooLarge{limit: limit}
 	}
 	return data, nil
+}
+
+type upstreamBodyTooLarge struct {
+	limit int64
+}
+
+func (e upstreamBodyTooLarge) Error() string {
+	if e.limit >= 1<<20 {
+		return fmt.Sprintf("上游弹幕响应超过大小限制（上限 %d MiB）", e.limit>>20)
+	}
+	return fmt.Sprintf("上游弹幕响应超过大小限制（上限 %d KiB）", e.limit>>10)
 }
 
 func upstreamTimingError(ctx context.Context, err error, phase upstreamPhase) error {

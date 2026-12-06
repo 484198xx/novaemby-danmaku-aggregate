@@ -192,6 +192,94 @@ func TestAggregateDistinguishesAnEmptyMatchFromOutage(t *testing.T) {
 	}
 }
 
+func TestAggregateSharedWaitReferencesOriginalRequest(t *testing.T) {
+	var matchingCalls, readingCalls atomic.Int32
+	reading := make(chan struct{})
+	allowResponse := make(chan struct{})
+	releaseResponse := sync.OnceFunc(func() { close(allowResponse) })
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /api/v2/match", func(w http.ResponseWriter, _ *http.Request) {
+		matchingCalls.Add(1)
+		fmt.Fprint(w, `{"isMatched":true,"matches":[{"episodeId":10}]}`)
+	})
+	mux.HandleFunc("GET /api/v2/comment/10", func(w http.ResponseWriter, r *http.Request) {
+		if readingCalls.Add(1) == 1 {
+			close(reading)
+		}
+		select {
+		case <-allowResponse:
+			w.WriteHeader(http.StatusBadGateway)
+		case <-r.Context().Done():
+		}
+	})
+	server := httptest.NewServer(mux)
+	defer server.Close()
+	defer releaseResponse()
+
+	agg := newAggregator(t.TempDir(), sourceClient{client: server.Client()})
+	sources := []source{{URL: server.URL}}
+	ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
+	defer cancel()
+	var log, otherLog diagnosticLog
+	owner := log.start(ctx, "userId", "viewer-a")
+	waiter := log.start(ctx, "userId", "viewer-b")
+	unrelatedWaiter := otherLog.start(ctx, "userId", "viewer-c")
+	results := make(chan error, 3)
+	resolve := func(requestContext context.Context) {
+		_, err := agg.resolve(requestContext, sources, "merge", "节目 S01E02")
+		results <- err
+	}
+	go resolve(owner)
+	select {
+	case <-reading:
+	case <-ctx.Done():
+		t.Fatal("original request did not start reading the upstream source")
+	}
+	go resolve(waiter)
+	go resolve(unrelatedWaiter)
+
+	waitEvent := func(log *diagnosticLog) diagnosticEntry {
+		t.Helper()
+		ticker := time.NewTicker(time.Millisecond)
+		defer ticker.Stop()
+		for {
+			for _, row := range log.snapshot() {
+				if row.Event == "aggregate.shared.wait" {
+					return row
+				}
+			}
+			select {
+			case <-ticker.C:
+			case <-ctx.Done():
+				t.Fatal("waiter did not join the existing request")
+			}
+		}
+	}
+	wait := waitEvent(&log)
+	if wait.RequestID != "2" || wait.Fields["userId"] != "viewer-b" || wait.Fields["sharedRequestId"] != "1" {
+		t.Fatalf("shared wait did not reference the original request: %+v", wait)
+	}
+	if wait := waitEvent(&otherLog); wait.Fields["userId"] != "viewer-c" || wait.Fields["sharedRequestId"] != "" {
+		t.Fatalf("wait in another diagnostic log exposes a cross-log reference: %+v", wait)
+	}
+	releaseResponse()
+
+	for range 3 {
+		if err := <-results; !errors.Is(err, errSourcesUnavailable) {
+			t.Fatalf("resolve error = %v, want shared upstream failure", err)
+		}
+	}
+	if matchingCalls.Load() != 1 || readingCalls.Load() != 1 {
+		t.Fatalf("matching calls = %d, reading calls = %d, want one of each", matchingCalls.Load(), readingCalls.Load())
+	}
+	for _, row := range log.snapshot() {
+		if row.Event == "aggregate.comments.error" && row.RequestID == "1" && row.Fields["userId"] == "viewer-a" {
+			return
+		}
+	}
+	t.Fatal("original request does not contain the upstream reading failure")
+}
+
 func TestFallbackReservesTimeForLaterSources(t *testing.T) {
 	mux := http.NewServeMux()
 	var unusedRequests atomic.Int32

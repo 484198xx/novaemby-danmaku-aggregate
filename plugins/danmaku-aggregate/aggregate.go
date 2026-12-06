@@ -37,9 +37,11 @@ type aggregator struct {
 }
 
 type aggregateFlight struct {
-	done     chan struct{}
-	comments []comment
-	err      error
+	requestID   string
+	diagnostics *diagnosticLog
+	done        chan struct{}
+	comments    []comment
+	err         error
 }
 
 type aggregateCacheEntry struct {
@@ -83,11 +85,12 @@ func (a *aggregator) resolveSeed(ctx context.Context, sources []source, mode, fi
 	trace(ctx, "aggregate.cache.miss", "弹幕缓存未命中", "sourceCount", len(sources),
 		"elapsedMs", time.Since(lookupStarted).Milliseconds())
 
+	request, _ := ctx.Value(diagnosticContextKey{}).(diagnosticRequest)
 	a.mu.Lock()
 	flight := a.inflight[key]
 	shared := flight != nil
 	if flight == nil {
-		flight = &aggregateFlight{done: make(chan struct{})}
+		flight = &aggregateFlight{requestID: request.id, diagnostics: request.log, done: make(chan struct{})}
 		a.inflight[key] = flight
 		// Multiple viewers can wait for the same upstream requests independently.
 		go a.runFlight(context.WithoutCancel(ctx), flight, key, sources, mode, fileName, seedSource, seedID)
@@ -95,7 +98,12 @@ func (a *aggregator) resolveSeed(ctx context.Context, sources []source, mode, fi
 	a.mu.Unlock()
 
 	if shared {
-		trace(ctx, "aggregate.shared.wait", "等待同一请求进行中的弹幕聚合", "sourceCount", len(sources))
+		sharedRequestID := ""
+		if request.log == flight.diagnostics {
+			sharedRequestID = flight.requestID
+		}
+		trace(ctx, "aggregate.shared.wait", "等待同一请求进行中的弹幕聚合",
+			"sourceCount", len(sources), "sharedRequestId", sharedRequestID)
 	}
 	select {
 	case <-flight.done:
@@ -196,7 +204,7 @@ func (a *aggregator) fetch(ctx context.Context, sources []source, mode, fileName
 		trace(ctx, "aggregate.comments.started", "开始读取上游弹幕", "sourceOrdinal", ordinal,
 			"budgetMs", min(sourceHTTPTimeout, remainingAggregateBudget(ctx)).Milliseconds())
 		commentsStarted := time.Now()
-		comments, err := client.comments(ctx, upstream, id)
+		comments, err := client.comments(ctx, upstream, id, ordinal)
 		elapsed := time.Since(commentsStarted).Milliseconds()
 		if err != nil {
 			trace(ctx, "aggregate.comments.error", "读取上游弹幕失败", "sourceOrdinal", ordinal,

@@ -3,7 +3,6 @@ const source = get("probe-source");
 const run = get("probe-run");
 const result = get("probe-result");
 const probeLog = get("probe-log");
-const filter = get("log-filter");
 const copy = get("copy");
 const error = get("load-error");
 if (window.self !== window.top) {
@@ -11,10 +10,14 @@ if (window.self !== window.top) {
   document.querySelector(".page-title").classList.add("visually-hidden");
 }
 const time = new Intl.DateTimeFormat("zh-CN", {hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23"});
+const number = new Intl.NumberFormat("zh-CN");
+const seconds = new Intl.NumberFormat("zh-CN", {maximumFractionDigits: 2});
 const fieldNames = {
   entry: "入口", client: "播放器", route: "接口", method: "方法", status: "HTTP",
   bytes: "字节", elapsedMs: "耗时(ms)", sourceOrdinal: "来源", sourceCount: "来源数",
   commentCount: "弹幕条数", inputCommentCount: "合并前条数", deduplicatedCommentCount: "去重条数",
+  upstreamCommentCount: "上游有效条数",
+  sharedRequestId: "发起查询的请求编号",
   timeoutMs: "单次上游请求上限(ms)", budgetMs: "本阶段上限(ms)", error: "错误",
   failedSourceCount: "失败来源", unfinishedSourceCount: "未完成来源", successfulSourceCount: "成功来源",
   skippedSourceCount: "跳过来源", workerCount: "并行请求数", complete: "完整结果",
@@ -33,12 +36,21 @@ let testing = false;
 let waiting;
 
 const logList = get("entries");
-const expandedUsers = new Set();
-const expandedRequests = new Set();
+const userList = get("log-users");
+const userSelect = get("log-user-select");
+const logWorkspace = get("log-workspace");
+const logDetail = get("log-detail");
+const logStartup = get("log-startup");
+const historySearch = get("history-search");
+const historyIssues = get("history-issues");
+const historyPageSize = 8;
+let historyPage = 0;
+let selectedUserKey = "";
+let selectedRequestID = "";
 const avatarLookups = new Map();
 const failedAvatars = new Map();
 const detailOnly = new Set(["userId", "userName", "device", "mediaTitle"]);
-const summaryFields = new Set([...detailOnly, "client", "itemId", "method", "route"]);
+const timelineOmissions = new Set([...detailOnly, "entry", "client", "itemId", "method", "route"]);
 const resultEvents = new Set(["media.result", "compat.comments.loaded", "probe.ok", "probe.empty"]);
 const activityLabels = {
   "/match": "自动匹配弹幕",
@@ -59,10 +71,6 @@ function formattedFields(fields = {}, omitted = detailOnly) {
       if (name === "format" && value === "emby-json") value = "Emby 分组 JSON";
       return `${fieldNames[name] || name} ${value}`;
     }).join(" · ");
-}
-
-function visibleEntries() {
-  return entries.filter((row) => !filter.value || row.requestId === filter.value);
 }
 
 function groupEntries(rows) {
@@ -88,9 +96,12 @@ function groupEntries(rows) {
     const title = fields.mediaTitle || titles.get(fields.itemId) || (fields.itemId && `媒体 #${fields.itemId}`);
     const result = steps.findLast((row) => resultEvents.has(row.event));
     const comments = result?.fields?.commentCount;
+    const ownerID = steps.find((row) => row.event === "aggregate.shared.wait")?.fields?.sharedRequestId;
+    const querySteps = requests.get(ownerID) || steps;
+    const partial = querySteps.some((row) => row.event === "aggregate.completed" && row.fields?.complete === false);
     let outcome = "";
     if (end?.fields?.status >= 400) outcome = `HTTP ${end.fields.status}`;
-    else if (typeof comments === "number") outcome = `${comments} 条弹幕`;
+    else if (typeof comments === "number") outcome = `${partial ? "部分失败 · " : ""}${number.format(comments)} 条弹幕`;
     else if (probe && last.event !== "probe.start") {
       const messages = { error: "测试失败", unmatched: "未匹配", matched: "读取中" };
       outcome = messages[last.event.slice(6)] || "";
@@ -99,7 +110,9 @@ function groupEntries(rows) {
       const size = encoded?.fields?.resultCount;
       outcome = typeof size === "number" ? `${size} 项结果` : `HTTP ${end.fields?.status}`;
     } else if (!playing && !system && first.event === "request.start") outcome = "处理中";
-    return { id, steps, fields, at: first.at, kind, title, outcome, system, warning: end?.fields?.status >= 400 || isWarning(last) };
+    const warning = end?.fields?.status >= 400 || isWarning(last) || partial;
+    const state = warning ? "warning" : comments > 0 ? "success" : "muted";
+    return { id, steps, fields, at: first.at, kind, title, outcome, end, playing, system, state };
   }).reverse().sort((a, b) => Date.parse(b.at) - Date.parse(a.at));
 
   for (const activity of activities) {
@@ -135,6 +148,166 @@ function logTime(at, className) {
   return node;
 }
 
+function duration(ms) {
+  if (!Number.isFinite(ms)) return "";
+  return ms >= 1000 ? `${seconds.format(ms / 1000)} 秒` : `${number.format(ms)} 毫秒`;
+}
+
+function sourceResults(steps, finished) {
+  const results = new Map();
+  for (const {event, fields = {}, message} of steps) {
+    const ordinal = fields.sourceOrdinal;
+    if (!Number.isInteger(ordinal) || ordinal < 1 ||
+        !/^(aggregate\.(fallback|match|comments|source)\.|source\.comments\.sampled$|probe\.|compat\.source\.)/.test(event)) continue;
+    if (!results.has(ordinal)) results.set(ordinal, {ordinal, label: "等待中", state: "muted", notes: []});
+    const item = results.get(ordinal);
+    const count = fields.commentCount;
+    switch (event) {
+    case "aggregate.match.started":
+      item.label = "正在匹配";
+      break;
+    case "aggregate.match.result":
+      item.label = fields.matched ? "已匹配" : "未匹配";
+      item.matchTime = fields.elapsedMs;
+      break;
+    case "aggregate.comments.started":
+    case "probe.matched":
+      item.label = "正在读取";
+      break;
+    case "aggregate.comments.result":
+    case "probe.ok":
+    case "probe.empty":
+      item.label = count > 0 ? `${number.format(count)} 条弹幕` : "无弹幕";
+      item.state = count > 0 ? "success" : "muted";
+      item.readTime = fields.elapsedMs;
+      break;
+    case "aggregate.fallback.selected":
+      item.notes.push("已采用");
+      break;
+    case "aggregate.match.error":
+    case "aggregate.comments.error":
+    case "aggregate.source.skipped":
+    case "compat.source.failed":
+    case "probe.error":
+      item.label = event === "aggregate.source.skipped" ? "排队结束"
+        : event === "aggregate.match.error" ? "匹配失败" : event === "aggregate.comments.error" ? "读取失败" : "查询失败";
+      item.state = "warning";
+      item.failure = fields.error || fields.reason || message;
+      item.readTime = fields.elapsedMs;
+      break;
+    case "source.comments.sampled":
+      item.notes.push(`从 ${number.format(fields.upstreamCommentCount)} 条抽样`);
+      break;
+    case "probe.unmatched":
+      item.label = "未匹配";
+      item.readTime = fields.elapsedMs;
+      break;
+    case "compat.source.ok":
+      item.label = `${number.format(fields.resultCount)} 项结果`;
+      item.readTime = fields.elapsedMs;
+      break;
+    }
+  }
+  return [...results.values()].sort((a, b) => a.ordinal - b.ordinal).map((item) =>
+    finished && ["等待中", "正在匹配", "已匹配", "正在读取"].includes(item.label)
+      ? {...item, label: "未完成", state: "warning"} : item);
+}
+
+function requestBody(activity, timelineOpen) {
+  const {steps, fields, end} = activity;
+  const body = element("div", "log-request-body");
+  const facts = element("div", "log-request-facts");
+  const events = new Map(steps.map((row) => [row.event, row]));
+  const shared = events.get("aggregate.shared.wait");
+  const ownerID = shared?.fields?.sharedRequestId;
+  const owner = ownerID && ownerID !== activity.id ? findRequest(ownerID) : null;
+  const sourceActivity = owner?.activity || activity;
+  const sourceSteps = sourceActivity.steps;
+  const probeEnd = steps.findLast((row) => /^probe\.(ok|empty|unmatched|error)$/.test(row.event));
+  const cacheWrite = events.get("aggregate.cache.write")?.fields;
+  const mode = sourceSteps.find((row) => row.event === "aggregate.started" || row.event === "aggregate.completed")?.fields?.mode;
+  const elapsed = end?.fields?.elapsedMs ?? probeEnd?.fields?.elapsedMs;
+  const skipped = sourceSteps.findLast((row) => row.event === "aggregate.fallback.selected")?.fields?.skippedSourceCount;
+  const cache = events.has("aggregate.cache.hit") ? "命中缓存"
+    : cacheWrite?.outcome === "stored" ? "已写缓存"
+      : events.has("aggregate.cache.skipped") ? "结果未缓存"
+        : !shared && events.has("aggregate.cache.miss") ? "未命中缓存" : "";
+  for (const [label, value] of [
+    ["响应", end?.fields?.status && `HTTP ${end.fields.status}`],
+    ["耗时", duration(elapsed)],
+    ["策略", mode === "merge" ? "合并去重" : mode === "fallback" ? "优先级回退" : ""],
+    ["查询", shared && "共用同片查询"],
+    ["缓存", cache],
+    ["来源", steps[0].event === "plugin.start" && Number.isInteger(fields.sourceCount) && `${fields.sourceCount} 个已配置`],
+  ]) {
+    if (!value) continue;
+    const fact = element("span", "log-fact");
+    fact.append(element("small", "log-fact-label", label), element("strong", "", value));
+    facts.append(fact);
+  }
+  if (facts.childElementCount) body.append(facts);
+
+  if (shared) {
+    if (owner) {
+      const link = element("button", "log-related-link", `查看发起请求 #${ownerID}`);
+      link.type = "button";
+      link.addEventListener("click", () => openRequest(ownerID));
+      body.append(link);
+    } else {
+      const note = ownerID ? `发起请求 #${ownerID} 已不在当前日志中。`
+        : "这条记录未关联发起请求，可查看同一分集较早的弹幕请求。";
+      body.append(element("p", "log-request-note", note));
+    }
+  }
+
+  const aggregateFinished = sourceSteps.some((row) => row.event === "aggregate.completed" || row.event === "aggregate.failed");
+  const sources = sourceResults(sourceSteps, Boolean(aggregateFinished || (!owner && (end || probeEnd))));
+  if (sources.length) {
+    const list = element("ul", "log-source-results");
+    list.setAttribute("aria-label", "弹幕来源结果");
+    for (const item of sources) {
+      const row = element("li", "log-source-result");
+      row.append(element("span", "log-source-name", `来源 ${item.ordinal}`));
+      const status = element("span", "log-source-state", item.label);
+      status.dataset.state = item.state;
+      row.append(status);
+      const total = [item.matchTime, item.readTime].filter(Number.isFinite);
+      const timing = total.length ? duration(total.reduce((sum, ms) => sum + ms, 0)) : "";
+      const detail = [item.failure, ...item.notes, timing].filter(Boolean).join(" · ");
+      if (detail) row.append(element("small", "log-source-note", detail));
+      list.append(row);
+    }
+    body.append(element("h4", "log-source-heading", owner ? "共用查询的来源结果" : "来源结果"), list);
+  }
+  const sourceFailure = sources.some((item) => item.state === "warning");
+  const warning = !shared && !sourceFailure && steps.findLast((row) => row.event !== "request.end" && isWarning(row));
+  const pending = sourceSteps.findLast((row) => row.event === "aggregate.failed")?.fields?.unfinishedSourceCount;
+  const note = skipped > 0 ? `已跳过 ${skipped} 个后续来源`
+    : pending > 0 ? `${pending} 个来源未在请求时限内完成`
+      : warning?.message;
+  if (note) {
+    const line = element("p", "log-request-note", note);
+    if (pending > 0 || warning) line.dataset.state = "warning";
+    body.append(line);
+  }
+
+  const actions = element("div", "log-detail-actions");
+  if (steps.length > 1) {
+    const timeline = element("details", "log-timeline");
+    timeline.open = timelineOpen;
+    const toggle = element("summary", "", "完整时间线");
+    toggle.append(element("span", "log-timeline-count", `${steps.length} 步`));
+    timeline.append(toggle, activitySteps(activity));
+    actions.append(timeline);
+  }
+  const copyOne = element("button", "log-copy-one", "复制本条");
+  copyOne.type = "button";
+  copyOne.addEventListener("click", () => copyEntries(steps, copyOne, "复制本条"));
+  actions.append(copyOne);
+  body.append(actions);
+  return body;
+}
+
 function activitySteps(activity) {
   const steps = element("ol", "log-steps");
   for (const row of activity.steps) {
@@ -143,7 +316,7 @@ function activitySteps(activity) {
     if (isWarning(row)) item.dataset.state = "warning";
     const content = element("div", "entry-content");
     content.append(element("p", "entry-message", row.message));
-    const details = formattedFields(row.fields, summaryFields);
+    const details = formattedFields(row.fields, timelineOmissions);
     if (details) content.append(element("p", "entry-details", details));
     item.append(logTime(row.at, "entry-meta"), content);
     steps.append(item);
@@ -188,80 +361,266 @@ function userAvatar(user) {
   return avatar;
 }
 
-function activityDisclosure(activity, filtered) {
-  const {id, kind, title, fields, at, outcome, warning} = activity;
-  const details = element("details", "log-request");
-  details.dataset.requestId = id;
-  details.open = filtered || expandedRequests.has(id);
-  const summary = element("summary", "log-request-summary");
-  const content = element("span", "log-description");
-  content.append(element("strong", "", [kind, title].filter(Boolean).join(" · ")));
-  const route = [fields.method, fields.route].filter(Boolean).join(" ");
-  content.append(element("small", "log-meta", [`#${id}`, fields.client, fields.device, route].filter(Boolean).join(" · ")));
-  const result = element("span", warning ? "log-meta log-warning" : "log-meta", outcome);
-  summary.append(content, result, logTime(at, "log-time"));
-  details.append(summary, activitySteps(activity));
-  return details;
+function accountItem(user, active, duplicateName) {
+  const item = document.createElement("li");
+  const button = element("button", "log-account");
+  button.type = "button";
+  button.dataset.userKey = user.key;
+  button.setAttribute("aria-pressed", String(active));
+  const identity = element("span", "log-account-name");
+  const count = `${number.format(user.activities.length)} 条活动`;
+  const detail = duplicateName ? `#${user.id} · ${count}` : count;
+  identity.append(element("strong", "", user.name), element("small", "", detail));
+  button.append(userAvatar(user), identity);
+  item.append(button);
+  return item;
 }
 
-function renderLogs() {
-  const picked = filter.value;
-  const wasFiltered = logList.dataset.filtered === "true";
-  const focused = logList.contains(document.activeElement) ? document.activeElement : null;
-  const focusedGroup = focused?.closest(".log-user")?.dataset.userKey;
-  const focusedRequest = focused?.closest(".log-request")?.dataset.requestId;
-  if (!wasFiltered) {
-    expandedUsers.clear();
-    expandedRequests.clear();
-    for (const item of logList.querySelectorAll(".log-user[open]")) expandedUsers.add(item.dataset.userKey);
-    for (const item of logList.querySelectorAll(".log-request[open]")) expandedRequests.add(item.dataset.requestId);
+function logOutcome(activity) {
+  const result = element("span", "log-outcome", activity.outcome);
+  result.dataset.state = activity.state;
+  return result;
+}
+
+function groupedHistory(activities) {
+  const groups = new Map();
+  const query = historySearch.value.trim().toLocaleLowerCase();
+  const requestID = /^#(\d+)$/.exec(query)?.[1];
+  for (const activity of activities) {
+    const itemId = !activity.system && activity.fields.itemId;
+    const key = itemId ? `media:${itemId}` : `request:${activity.id}`;
+    if (!groups.has(key)) groups.set(key, {key, itemId, activities: []});
+    groups.get(key).activities.push(activity);
   }
-  logList.dataset.filtered = String(Boolean(picked));
-  const rows = document.createDocumentFragment();
+  const titleCounts = new Map();
+  for (const group of groups.values()) {
+    const latest = group.activities[0];
+    const mediaRequest = group.activities.find((activity) => !activity.playing);
+    group.title = mediaRequest?.title || latest.title || latest.kind;
+    if (group.itemId) titleCounts.set(group.title, (titleCounts.get(group.title) || 0) + 1);
+    group.primary = requestID ? group.activities.find((activity) =>
+      activity.id === requestID && (!historyIssues.checked || activity.state === "warning"))
+      : historyIssues.checked ? group.activities.find((activity) => activity.state === "warning")
+        : mediaRequest || latest;
+  }
+  for (const group of groups.values()) {
+    if (group.itemId && titleCounts.get(group.title) > 1) group.mediaLabel = `媒体 #${group.itemId}`;
+  }
+  return [...groups.values()].filter((group) => group.primary &&
+    (!query || requestID || group.activities.some((activity) =>
+      (activity.title || activity.kind).toLocaleLowerCase().includes(query))));
+}
+
+function activityItem(group, active) {
+  const {id, kind, fields, at, outcome, state} = group.primary;
+  const item = document.createElement("li");
+  const button = element("button", "log-activity");
+  button.type = "button";
+  button.dataset.groupKey = group.key;
+  button.dataset.requestId = id;
+  button.dataset.state = state;
+  button.setAttribute("aria-pressed", String(active));
+  const description = element("span", "log-description");
+  description.append(element("strong", "", group.title));
+  button.title = group.title;
+  const context = [group.mediaLabel, group.activities.length > 1 ? `${number.format(group.activities.length)} 条活动` : group.title !== kind && kind,
+    fields.client].filter(Boolean).join(" · ");
+  if (context) description.append(element("small", "log-meta", context));
+  const meta = element("span", "log-activity-meta");
+  if (outcome) meta.append(logOutcome(group.primary));
+  meta.append(logTime(at, "log-time"));
+  button.append(description, meta);
+  item.append(button);
+  return item;
+}
+
+function renderDetail(activity, group) {
+  const retainedTimeline = logDetail.dataset.requestId === activity.id && logDetail.querySelector(".log-timeline")?.open;
+  logDetail.dataset.requestId = activity.id;
+  const {title, kind, fields, id, outcome} = activity;
+  const back = element("button", "log-back", "返回活动");
+  back.type = "button";
+  back.addEventListener("click", () => {
+    logWorkspace.dataset.view = "list";
+    logList.querySelector('[aria-pressed="true"]')?.focus();
+  });
+  const heading = element("div", "log-detail-heading");
+  const label = element("h3", "", group.title || title || kind);
+  label.id = "log-detail-title";
+  label.tabIndex = -1;
+  heading.append(label);
+  if (outcome) heading.append(logOutcome(activity));
+  const route = [fields.method, fields.route].filter(Boolean).join(" ");
+  const meta = [title && kind, fields.client, fields.device, route, `#${id}`].filter(Boolean).join(" · ");
+  const context = element("p", "log-detail-meta");
+  context.append(element("span", "", meta), logTime(activity.at, "log-time"));
+  heading.append(context);
+  logDetail.replaceChildren(back, heading);
+  if (group.activities.length > 1) {
+    const picker = element("label", "log-record-picker");
+    const select = element("select");
+    select.id = "log-related-entry";
+    for (const item of group.activities) {
+      const label = [time.format(new Date(item.at)), item.kind, item.outcome, `#${item.id}`].filter(Boolean).join(" · ");
+      select.append(new Option(label, item.id));
+    }
+    select.value = activity.id;
+    select.addEventListener("change", () => {
+      selectedUserKey = userSelect.value;
+      selectedRequestID = select.value;
+      renderLogs();
+    });
+    picker.append(element("small", "", "单次记录"), select);
+    logDetail.append(picker);
+  }
+  logDetail.append(requestBody(activity, retainedTimeline));
+}
+
+function renderLogs({resetHistory = false} = {}) {
+  const focused = logWorkspace.contains(document.activeElement) ? document.activeElement : null;
+  const userKey = focused?.dataset.userKey;
+  const groupKey = focused?.dataset.groupKey;
+  const control = focused?.closest("#log-detail") && [".log-back", ".log-timeline > summary", ".log-copy-one", ".log-related-link", "#log-detail-title", "#log-related-entry"]
+    .find((selector) => focused.matches(selector));
+  const historyOffset = resetHistory ? 0 : logList.scrollTop;
+  const peopleOffset = userList.scrollLeft;
+  const peopleTop = userList.scrollTop;
+  const count = userGroups.reduce((total, user) => total + user.activities.length, 0);
+  const sole = count === 1 ? userGroups[0].activities[0] : null;
+  const startup = sole?.steps.length === 1 && sole.steps[0].event === "plugin.start";
+  get("entries-total").textContent = count && !startup ? `${number.format(count)} 条活动` : "";
+  get("empty").hidden = count > 0;
+  copy.disabled = !count;
+  logStartup.hidden = !startup;
+  logWorkspace.hidden = !count || startup;
+  if (startup) {
+    const configured = sole.fields.sourceCount;
+    const facts = [Number.isInteger(configured) && `${configured} 个来源`,
+      typeof sole.fields.apiEnabled === "boolean" && `手动接入${sole.fields.apiEnabled ? "已开启" : "未开启"}`].filter(Boolean);
+    logStartup.replaceChildren(element("strong", "", "插件已启动"),
+      element("small", "", facts.join(" · ")), logTime(sole.at, "log-time"));
+  }
+  if (logWorkspace.hidden) return;
+
+  const selectedUser = userGroups.find((user) => user.key === selectedUserKey);
+  const currentUser = selectedUser || userGroups[0];
+  if (selectedUserKey && !selectedUser) {
+    historyPage = 0;
+    selectedRequestID = "";
+    historySearch.value = "";
+    historyIssues.checked = false;
+  }
+  selectedUserKey = currentUser.key;
+  const groups = groupedHistory(currentUser.activities);
+  const selectedIndex = groups.findIndex((group) => group.activities.some((item) => item.id === selectedRequestID));
+  const pageCount = Math.max(1, Math.ceil(groups.length / historyPageSize));
+  if (selectedIndex >= 0) historyPage = Math.floor(selectedIndex / historyPageSize);
+  historyPage = Math.max(0, Math.min(historyPage, pageCount - 1));
+  const page = groups.slice(historyPage * historyPageSize, (historyPage + 1) * historyPageSize);
+  const activeGroup = groups[selectedIndex] || page[0];
+  const activity = activeGroup?.activities.find((item) => item.id === selectedRequestID) || activeGroup?.primary;
+  if (selectedIndex < 0) {
+    selectedRequestID = "";
+    logWorkspace.dataset.view = "list";
+  }
+  get("history-controls").hidden = currentUser.activities.length <= historyPageSize && !historySearch.value && !historyIssues.checked;
+  get("history-empty").hidden = groups.length > 0;
+  get("history-pages").hidden = pageCount <= 1;
+  const position = get("history-position");
+  const pageLabel = `${historyPage + 1} / ${pageCount}`;
+  if (position.textContent !== pageLabel) position.textContent = pageLabel;
+  get("history-prev").disabled = historyPage === 0;
+  get("history-next").disabled = historyPage + 1 === pageCount;
   const nameCounts = new Map();
   for (const user of userGroups) {
     if (user.id) nameCounts.set(user.name, (nameCounts.get(user.name) || 0) + 1);
   }
-  let focusTarget;
-  for (const user of userGroups) {
-    const activities = picked ? user.activities.filter((activity) => activity.id === picked) : user.activities;
-    if (!activities.length) continue;
-    const latest = activities[0];
-    const group = element("details", "log-user");
-    group.dataset.userKey = user.key;
-    group.open = Boolean(picked) || expandedUsers.has(user.key);
-    const summary = element("summary", "log-user-summary");
-    const description = element("span", "log-description");
-    const recent = [latest.kind, latest.title, latest.fields.client, latest.outcome].filter(Boolean).join(" · ");
-    const name = element("strong", "", user.name);
-    if (user.id && nameCounts.get(user.name) > 1) name.append(element("span", "log-account-id", ` · #${user.id}`));
-    description.append(name, element("small", "log-meta", recent));
-    summary.append(userAvatar(user), description, element("span", "log-user-count", `${activities.length} 条活动`),
-      logTime(latest.at, "log-time"));
-    group.append(summary);
-    const list = element("ul", "log-activities");
-    for (const activity of activities) {
-      const item = document.createElement("li");
-      const disclosure = activityDisclosure(activity, Boolean(picked));
-      item.append(disclosure);
-      list.append(item);
-      if (focusedRequest === activity.id) focusTarget = disclosure.firstElementChild;
-    }
-    if (focusedGroup === user.key && !focusedRequest) focusTarget = summary;
-    group.append(list);
-    const item = document.createElement("li");
-    item.append(group);
-    rows.append(item);
-  }
-  logList.replaceChildren(rows);
-  focusTarget?.focus({preventScroll: true});
-  const count = userGroups.reduce((total, user) => total + user.activities.length, 0);
-  const users = userGroups.filter((user) => user.id).length;
-  get("entries-total").textContent = picked ? `1 / ${count} 条活动`
-    : [users ? `${users} 位用户` : "", `${count} 条活动`].filter(Boolean).join(" · ");
-  get("empty").hidden = count > 0;
-  copy.disabled = !count;
+  const duplicate = (user) => user.id && nameCounts.get(user.name) > 1;
+  userList.replaceChildren(...userGroups.map((user) => accountItem(user, user === currentUser, duplicate(user))));
+  userSelect.replaceChildren(...userGroups.map((user) => {
+    const name = duplicate(user) ? `${user.name} · #${user.id}` : user.name;
+    return new Option(`${name} · ${number.format(user.activities.length)} 条`, user.key);
+  }));
+  userSelect.value = currentUser.key;
+  get("log-active-avatar").replaceChildren(userAvatar(currentUser));
+  logList.replaceChildren(...page.map((group) => activityItem(group, group === activeGroup)));
+  logDetail.hidden = !activity;
+  if (activity) renderDetail(activity, activeGroup);
+  logList.scrollTop = historyOffset;
+  userList.scrollLeft = peopleOffset;
+  userList.scrollTop = peopleTop;
+  const focusTarget = userKey ? [...userList.querySelectorAll(".log-account")].find((button) => button.dataset.userKey === userKey)
+    : groupKey ? [...logList.querySelectorAll(".log-activity")].find((button) => button.dataset.groupKey === groupKey)
+      : control && logDetail.querySelector(control);
+  if (focusTarget?.getClientRects().length) focusTarget.focus({preventScroll: true});
 }
+
+function selectRequest(userKey, requestID) {
+  const resetHistory = userSelect.value !== userKey;
+  selectedUserKey = userKey;
+  selectedRequestID = requestID;
+  logWorkspace.dataset.view = "detail";
+  renderLogs({resetHistory});
+  if (logDetail.querySelector(".log-back").getClientRects().length) {
+    get("log-detail-title").focus();
+  }
+}
+
+function findRequest(id) {
+  for (const user of userGroups) {
+    const activity = user.activities.find((item) => item.id === id);
+    if (activity) return {user, activity};
+  }
+  return null;
+}
+
+function openRequest(id) {
+  const match = findRequest(id);
+  if (!match) return;
+  historySearch.value = "";
+  historyIssues.checked = false;
+  selectRequest(match.user.key, id);
+  logList.querySelector('[aria-pressed="true"]')?.scrollIntoView({block: "nearest", inline: "nearest"});
+  const title = get("log-detail-title");
+  title.scrollIntoView({block: "nearest"});
+  title.focus({preventScroll: true});
+}
+
+function selectUser(userKey) {
+  selectedUserKey = userKey;
+  historySearch.value = "";
+  historyIssues.checked = false;
+  refreshHistory();
+}
+
+function refreshHistory(page = 0) {
+  historyPage = page;
+  selectedRequestID = "";
+  logWorkspace.dataset.view = "list";
+  renderLogs({resetHistory: true});
+}
+
+historySearch.addEventListener("input", () => refreshHistory());
+historyIssues.addEventListener("change", () => refreshHistory());
+for (const [id, increment] of [["history-prev", -1], ["history-next", 1]]) {
+  get(id).addEventListener("click", (event) => {
+    refreshHistory(historyPage + increment);
+    if (event.currentTarget.disabled) logList.querySelector(".log-activity")?.focus();
+  });
+}
+
+userSelect.addEventListener("change", () => selectUser(userSelect.value));
+userList.addEventListener("click", (event) => {
+  const button = event.target.closest(".log-account");
+  if (button && button.getAttribute("aria-pressed") === "false") selectUser(button.dataset.userKey);
+});
+
+logList.addEventListener("click", (event) => {
+  const button = event.target.closest(".log-activity");
+  if (!button) return;
+  const user = userList.querySelector('[aria-pressed="true"]');
+  selectRequest(user.dataset.userKey, button.dataset.requestId);
+});
 
 function renderSnapshot(snapshot) {
   const newSignature = JSON.stringify(snapshot.entries);
@@ -269,18 +628,9 @@ function renderSnapshot(snapshot) {
     entriesSignature = newSignature;
     entries = snapshot.entries;
     userGroups = groupEntries(entries);
-    const previous = filter.value;
-    const options = userGroups.map((user) => {
-      const group = document.createElement("optgroup");
-      group.label = user.name;
-      for (const {id, kind} of user.activities) group.append(new Option(`#${id} · ${kind}`, id));
-      return group;
-    });
-    filter.replaceChildren(new Option("全部活动", ""), ...options);
-    if ([...filter.options].some((option) => option.value === previous)) filter.value = previous;
-    filter.disabled = !userGroups.length;
     renderLogs();
   }
+
 
   const labels = snapshot.sourceLabels || [];
   const signature = JSON.stringify(labels);
@@ -329,13 +679,7 @@ document.addEventListener("source-settings-saved", async () => {
   if (waiting) await waiting;
   await reload();
 });
-filter.addEventListener("change", renderLogs);
-probeLog.addEventListener("click", () => {
-  get("request-logs").open = true;
-  filter.value = probeRequest;
-  renderLogs();
-  filter.focus();
-});
+probeLog.addEventListener("click", () => openRequest(probeRequest));
 get("probe-form").addEventListener("submit", async (event) => {
   event.preventDefault();
   const ordinal = Number(source.value);
@@ -370,8 +714,8 @@ get("probe-form").addEventListener("submit", async (event) => {
   }
 });
 
-copy.addEventListener("click", async () => {
-  const content = visibleEntries().map((row) => {
+async function copyEntries(rows, button, label) {
+  const content = rows.map((row) => {
     const details = formattedFields(row.fields);
     return [row.at, `#${row.requestId}`, row.message, details].filter(Boolean).join("  ");
   }).join("\n");
@@ -379,7 +723,7 @@ copy.addEventListener("click", async () => {
     if (!navigator.clipboard) throw new Error("clipboard unavailable");
     await navigator.clipboard.writeText(content);
     get("copy-status").textContent = "日志已复制";
-    copy.textContent = "已复制";
+    button.textContent = "已复制";
   } catch {
     const link = document.createElement("a");
     const blob = URL.createObjectURL(new Blob([content], {type: "text/plain;charset=utf-8"}));
@@ -388,10 +732,12 @@ copy.addEventListener("click", async () => {
     link.click();
     setTimeout(() => URL.revokeObjectURL(blob), 1000);
     get("copy-status").textContent = "日志已下载";
-    copy.textContent = "已下载";
+    button.textContent = "已下载";
   }
-  setTimeout(() => { copy.textContent = "复制日志"; }, 2000);
-});
+  setTimeout(() => { button.textContent = label; }, 2000);
+}
+
+copy.addEventListener("click", () => copyEntries(entries, copy, "复制日志"));
 
 reload();
 setInterval(() => { if (!document.hidden) reload(); }, 5000);
