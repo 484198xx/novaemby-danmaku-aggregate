@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"reflect"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -267,31 +268,86 @@ func (transport *aggregateBudgetTransport) RoundTrip(r *http.Request) (*http.Res
 	return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(body))}, nil
 }
 
-func TestMergeReservesTimeForQueuedSources(t *testing.T) {
+func TestMergeStartsOtherSourcesWhileFourSourcesWaitForPermits(t *testing.T) {
 	mux := http.NewServeMux()
-	mux.HandleFunc("POST /slow/{source}/api/v2/match", func(_ http.ResponseWriter, r *http.Request) {
-		_, _ = io.Copy(io.Discard, r.Body)
-		<-r.Context().Done()
+	heldResponses := make(chan struct{}, 4)
+	allowBody := make(chan struct{})
+	releaseBodies := sync.OnceFunc(func() { close(allowBody) })
+	mux.HandleFunc("GET /busy/{source}/api/v2/hold", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		w.(http.Flusher).Flush()
+		heldResponses <- struct{}{}
+		select {
+		case <-allowBody:
+			fmt.Fprint(w, "{}")
+		case <-r.Context().Done():
+		}
+	})
+	mux.HandleFunc("POST /busy/{source}/api/v2/match", func(w http.ResponseWriter, _ *http.Request) {
+		select {
+		case <-allowBody:
+		default:
+			t.Error("match reached a busy source before its HTTP body was released")
+		}
+		fmt.Fprint(w, `{"isMatched":false,"matches":[]}`)
 	})
 	mux.HandleFunc("POST /healthy/api/v2/match", func(w http.ResponseWriter, _ *http.Request) {
 		fmt.Fprint(w, `{"isMatched":true,"matches":[{"episodeId":10}]}`)
 	})
+	healthyRead := make(chan struct{}, 1)
 	mux.HandleFunc("GET /healthy/api/v2/comment/10", func(w http.ResponseWriter, _ *http.Request) {
-		fmt.Fprint(w, `{"comments":[{"p":"12,1,16777215","m":"Last queued source"}]}`)
+		fmt.Fprint(w, `{"comments":[{"p":"12,1,16777215","m":"Independent source"}]}`)
+		healthyRead <- struct{}{}
 	})
 	server := httptest.NewServer(mux)
 	defer server.Close()
+	defer releaseBodies()
 	var sources []source
-	for i := range mergeWorkers {
-		sources = append(sources, source{URL: fmt.Sprintf("%s/slow/%d", server.URL, i)})
+	for i := range 4 {
+		sources = append(sources, source{URL: fmt.Sprintf("%s/busy/%d", server.URL, i), Concurrency: 1})
 	}
 	sources = append(sources, source{URL: server.URL + "/healthy"})
-	agg := newAggregator("", sourceClient{client: server.Client()})
-	ctx, cancel := context.WithTimeout(t.Context(), 1200*time.Millisecond)
+	client := sourceClient{client: server.Client(), limiter: newSourceLimiter(sources)}
+	agg := newAggregator("", client)
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
 	defer cancel()
 
-	got, complete, err := agg.fetch(ctx, sources, "merge", "节目 S01E02", -1, 0)
-	if err != nil || complete || len(got) != 1 || got[0].Text != "Last queued source" {
-		t.Fatalf("merge = %+v, complete = %v, error = %v", got, complete, err)
+	directErrors := make(chan error, 4)
+	for _, upstream := range sources[:4] {
+		go func() {
+			_, err := client.fetch(ctx, upstream, "/hold", nil, nil, maxUpstreamMetadata)
+			directErrors <- err
+		}()
+	}
+	for range 4 {
+		select {
+		case <-heldResponses:
+		case <-ctx.Done():
+			t.Fatal("direct requests did not reach the busy sources")
+		}
+	}
+
+	merged := make(chan error, 1)
+	go func() {
+		got, complete, err := agg.fetch(ctx, sources, "merge", "节目 S01E02", -1, 0)
+		if err != nil || !complete || len(got) != 1 || got[0].Text != "Independent source" {
+			merged <- fmt.Errorf("merge = %+v, complete = %v, error = %v", got, complete, err)
+			return
+		}
+		merged <- nil
+	}()
+	select {
+	case <-healthyRead:
+		releaseBodies()
+	case <-ctx.Done():
+		t.Fatal("a healthy source waited behind the busy sources")
+	}
+	for range 4 {
+		if err := <-directErrors; err != nil {
+			t.Fatalf("direct request: %v", err)
+		}
+	}
+	if err := <-merged; err != nil {
+		t.Fatal(err)
 	}
 }

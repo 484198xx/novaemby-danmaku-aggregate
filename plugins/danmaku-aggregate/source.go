@@ -21,6 +21,8 @@ import (
 
 const (
 	maxSources             = 8
+	defaultSourceConcurrency = 4
+	maxSourceConcurrency     = 8
 	maxUpstreamBody        = 4 << 20
 	maxUpstreamMetadata    = 256 << 10
 	maxUpstreamComments    = 25000
@@ -28,8 +30,9 @@ const (
 )
 
 type source struct {
-	Name string
-	URL  string
+	Name        string
+	URL         string
+	Concurrency int `json:"-"`
 }
 
 func parseSources(raw string) ([]source, error) {
@@ -72,7 +75,8 @@ func parseSources(raw string) ([]source, error) {
 }
 
 type sourceClient struct {
-	client *http.Client
+	client  *http.Client
+	limiter *sourceLimiter
 }
 
 type upstreamPhase uint32
@@ -84,10 +88,11 @@ const (
 	upstreamSending
 	upstreamHeaders
 	upstreamBody
+	upstreamQueue
 )
 
-// upstreamTimeout carries only a local phase enum. It discards the transport
-// error, which may contain the source URL, proxy credentials, or query.
+// upstreamTimeout carries only a local phase, without the transport error,
+// which may contain the source URL, proxy credentials, or query.
 type upstreamTimeout struct {
 	phase upstreamPhase
 }
@@ -104,6 +109,8 @@ func (e upstreamTimeout) Error() string {
 		return "等待上游弹幕接口响应头超时"
 	case upstreamBody:
 		return "读取上游弹幕响应体超时"
+	case upstreamQueue:
+		return "等候弹幕源请求名额超时"
 	default:
 		return "连接上游弹幕接口超时（TCP 或代理）"
 	}
@@ -603,6 +610,15 @@ func (c sourceClient) fetch(ctx context.Context, s source, endpoint string, quer
 	client := c.client
 	if client == nil {
 		client = http.DefaultClient
+	}
+	if c.limiter != nil {
+		queueContext, cancelQueue := context.WithTimeout(ctx, sourceHTTPTimeout)
+		release, err := c.limiter.acquire(queueContext, s.URL)
+		cancelQueue()
+		if err != nil {
+			return nil, err
+		}
+		defer release()
 	}
 	response, err := client.Do(request)
 	if err != nil {

@@ -29,7 +29,7 @@
 
 .source-row {
   display: grid;
-  grid-template-columns: 24px minmax(108px, 1fr) minmax(160px, 3fr) auto;
+  grid-template-columns: 24px minmax(108px, 1fr) minmax(160px, 3fr) 78px auto;
   align-items: end;
   gap: 8px 10px;
   padding-bottom: 12px;
@@ -48,8 +48,9 @@
   font-variant-numeric: tabular-nums;
 }
 
-.source-row :is(.source-name, .source-url) input { width: 100%; }
-.source-row-actions { grid-column: 4; grid-row: 1; }
+.source-row input { width: 100%; }
+.source-concurrency[hidden] { display: none; }
+.source-row-actions { grid-column: 5; grid-row: 1; }
 
 .source-tools,
 .source-row-actions,
@@ -86,11 +87,12 @@
 @media (max-width: 700px) {
   .source-manager { padding: 13px; }
   .source-row {
-    grid-template-columns: 20px minmax(0, 1fr);
+    grid-template-columns: 20px 78px minmax(0, 1fr);
     column-gap: 8px;
   }
-  .source-row :is(.source-url, .source-row-actions) { grid-column: 2; }
-  .source-row-actions { grid-row: auto; }
+  .source-row :is(.source-name, .source-url) { grid-column: 2 / -1; }
+  .source-concurrency { grid-column: 2; }
+  .source-row-actions { grid-column: 3; grid-row: auto; justify-content: end; }
 }
 
 @media (max-width: 480px) {

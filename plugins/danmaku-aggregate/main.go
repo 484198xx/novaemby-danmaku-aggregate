@@ -35,22 +35,19 @@ type settings struct {
 }
 
 func readSettings(config sdk.Config) (settings, error) {
-	sources, err := parseSources(config.String("sources"))
+	return readSettingsWithSources(config, sourceSettingsValuesFromConfig(config))
+}
+
+func readSettingsWithSources(config sdk.Config, values sourceSettingsValues) (settings, error) {
+	sources, err := values.sourceList()
 	if err != nil {
 		return settings{}, err
-	}
-	mode := config.String("mode")
-	if mode == "" {
-		mode = "merge"
-	}
-	if mode != "merge" && mode != "fallback" {
-		return settings{}, errors.New("多源策略必须是合并去重或按优先级回退")
 	}
 	key := strings.TrimSpace(config.String("accessKey"))
 	if key != "" && !accessKeyPattern.MatchString(key) {
 		return settings{}, errors.New("播放器接入密钥须为 16–128 位字母、数字、下划线或连字符")
 	}
-	return settings{sources: sources, mode: mode, accessKey: key}, nil
+	return settings{sources: sources, mode: values.Mode, accessKey: key}, nil
 }
 
 type plugin struct {
@@ -95,9 +92,11 @@ func (p *plugin) start(h *sdk.Host) error {
 	}
 	p.host = h
 	p.sourceSettings = saved
+	configuration := p.settings()
+	p.client.limiter = newSourceLimiter(configuration.sources)
+	saved.onSave = p.client.limiter.configure
 	p.aggregator = newAggregator(h.DataDir(), p.client)
 	p.compatIDs = newCompatIndex(h.DataDir())
-	configuration := p.settings()
 	trace(p.diagnostics.start(context.Background()), "plugin.start", "弹幕插件已启动", "sourceCount", len(configuration.sources), "apiEnabled", configuration.accessKey != "")
 	return nil
 }
@@ -125,11 +124,11 @@ func (p *plugin) settings() settings {
 		return settings{}
 	}
 	config := p.host.Config()
-	if !isSourceSettingsBridge(p.host) {
-		stored := p.sourceSettings.snapshot()
-		config["sources"], config["mode"] = stored.Sources, stored.Mode
+	if isSourceSettingsBridge(p.host) {
+		current, _ := readSettings(config)
+		return current
 	}
-	current, _ := readSettings(config)
+	current, _ := readSettingsWithSources(config, p.sourceSettings.snapshot())
 	return current
 }
 

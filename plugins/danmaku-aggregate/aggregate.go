@@ -17,8 +17,6 @@ import (
 
 const (
 	aggregateTimeout       = 22 * time.Second
-	mergeWorkers           = 4
-	concurrentSourceReads  = 4
 	aggregateCacheTTL      = 12 * time.Hour
 	aggregateEmptyCacheTTL = 15 * time.Minute
 	aggregateCacheEntries  = 256
@@ -32,7 +30,6 @@ var errSourcesUnavailable = errors.New("all danmaku sources failed")
 type aggregator struct {
 	client   sourceClient
 	cacheDir string
-	upstream chan struct{}
 
 	mu       sync.Mutex
 	inflight map[string]*aggregateFlight
@@ -52,7 +49,7 @@ type aggregateCacheEntry struct {
 
 func newAggregator(dataDir string, client sourceClient) *aggregator {
 	a := &aggregator{
-		client: client, upstream: make(chan struct{}, concurrentSourceReads),
+		client:   client,
 		inflight: make(map[string]*aggregateFlight),
 	}
 	if dataDir != "" {
@@ -157,15 +154,18 @@ func (a *aggregator) fetch(ctx context.Context, sources []source, mode, fileName
 	fetchOne := func(ctx context.Context, position, index int) aggregateSourceResult {
 		// Upstream client errors contain fixed descriptions and numeric status codes.
 		ordinal := index + 1
+		upstream := sources[index]
 		queueStarted := time.Now()
-		select {
-		case a.upstream <- struct{}{}:
-			defer func() { <-a.upstream }()
-		case <-ctx.Done():
+		release, err := a.client.limiter.acquire(ctx, upstream.URL)
+		if err != nil {
 			trace(ctx, "aggregate.source.skipped", "等候上游请求名额时已结束",
-				"sourceOrdinal", ordinal, "elapsedMs", time.Since(queueStarted).Milliseconds(), "error", ctx.Err().Error())
-			return aggregateSourceResult{index: position, err: ctx.Err()}
+				"sourceOrdinal", ordinal, "elapsedMs", time.Since(queueStarted).Milliseconds(), "error", err.Error())
+			return aggregateSourceResult{index: position, err: err}
 		}
+		defer release()
+		// This copy is used only for the source whose permit is held here.
+		client := a.client
+		client.limiter = nil
 		id := seedID
 		if index != seedSource {
 			// Keep part of the source budget for reading comments after a successful match.
@@ -175,7 +175,7 @@ func (a *aggregator) fetch(ctx context.Context, sources []source, mode, fileName
 			trace(ctx, "aggregate.match.started", "开始匹配弹幕剧集", "sourceOrdinal", ordinal,
 				"budgetMs", matchBudget.Milliseconds())
 			matchStarted := time.Now()
-			matchedID, found, err := a.client.match(matchContext, sources[index], fileName)
+			matchedID, found, err := client.match(matchContext, upstream, fileName)
 			cancelMatch()
 			elapsed := time.Since(matchStarted).Milliseconds()
 			if err != nil {
@@ -196,7 +196,7 @@ func (a *aggregator) fetch(ctx context.Context, sources []source, mode, fileName
 		trace(ctx, "aggregate.comments.started", "开始读取上游弹幕", "sourceOrdinal", ordinal,
 			"budgetMs", min(sourceHTTPTimeout, remainingAggregateBudget(ctx)).Milliseconds())
 		commentsStarted := time.Now()
-		comments, err := a.client.comments(ctx, sources[index], id)
+		comments, err := client.comments(ctx, upstream, id)
 		elapsed := time.Since(commentsStarted).Milliseconds()
 		if err != nil {
 			trace(ctx, "aggregate.comments.error", "读取上游弹幕失败", "sourceOrdinal", ordinal,
@@ -250,29 +250,12 @@ func (a *aggregator) fetch(ctx context.Context, sources []source, mode, fileName
 		return finish(nil, successes == len(order))
 	}
 
-	workerCount := min(mergeWorkers, len(order))
 	trace(ctx, "aggregate.started", "并行查询并合并弹幕源", "mode", mode,
-		"sourceCount", len(order), "workerCount", workerCount)
+		"sourceCount", len(order), "workerCount", len(order))
 	results := make(chan aggregateSourceResult, len(order))
-	jobs := make(chan int, len(order))
-	for position := range order {
-		jobs <- position
-	}
-	close(jobs)
-	for range workerCount {
+	for position, index := range order {
 		go func() {
-			for position := range jobs {
-				if ctx.Err() != nil {
-					return
-				}
-				// Leave time for queued sources even when the first workers stall.
-				waves := 1 + (len(order)-position-1)/workerCount
-				budget := remainingAggregateBudget(ctx) / time.Duration(waves)
-				sourceContext, cancel := context.WithTimeout(ctx, budget)
-				result := fetchOne(sourceContext, position, order[position])
-				cancel()
-				results <- result
-			}
+			results <- fetchOne(ctx, position, index)
 		}()
 	}
 	groups := make([][]comment, len(order))

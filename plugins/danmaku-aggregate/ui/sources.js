@@ -3,6 +3,8 @@
   if (!root) return;
 
   const maxSources = 8;
+  const defaultConcurrency = 4;
+  const maxConcurrency = 8;
   const configEndpoint = "./source-settings";
   const nativeConfigEndpoint = "/api/v1/admin/plugins/danmaku-aggregate/config";
   root.classList.add("source-manager");
@@ -49,6 +51,9 @@
         </label>
         <label class="source-url">API 基础地址
           <input type="url" aria-describedby="source-address-note" autocomplete="off" spellcheck="false" required>
+        </label>
+        <label class="source-concurrency" title="此来源可同时处理的请求数（1–8）">并发上限
+          <input type="number" min="1" max="${maxConcurrency}" step="1" inputmode="numeric" required>
         </label>
         <div class="source-row-actions">
           <button class="source-move" type="button" data-action="up" title="上移">↑</button>
@@ -116,10 +121,11 @@
       const number = index + 1;
       row.dataset.index = String(index);
       row.querySelector(".source-position").textContent = String(number);
-      for (const field of ["name", "url"]) {
+      row.querySelector(".source-concurrency").hidden = saved.config.native;
+      for (const [field, label] of [["name", "名称"], ["url", "API 基础地址"], ["concurrency", "并发上限"]]) {
         const input = row.querySelector(`.source-${field} input`);
         input.value = entry[field];
-        input.setAttribute("aria-label", `来源 ${number} ${field === "name" ? "名称" : "API 基础地址"}`);
+        input.setAttribute("aria-label", `来源 ${number} ${label}`);
         input.addEventListener("input", () => {
           entry[field] = input.value;
           input.setCustomValidity("");
@@ -145,11 +151,12 @@
   }
 
   function useSettings(config) {
-    const sources = config.sources.split("\n").map((line) => line.trim()).filter(Boolean).map((line) => {
+    const sources = config.sources.split("\n").map((line) => line.trim()).filter(Boolean).map((line, index) => {
       const separator = line.indexOf("|");
-      return separator < 0
+      const entry = separator < 0
         ? {name: "", url: line}
         : {name: line.slice(0, separator).trim(), url: line.slice(separator + 1).trim()};
+      return {...entry, concurrency: String(config.concurrency?.[index] ?? defaultConcurrency)};
     });
     saved = {config, sources, mode: config.mode};
     draft = saved.sources.map((entry) => ({...entry}));
@@ -174,7 +181,9 @@
     if (!response.ok) {
       const message = data?.message || data?.error;
       const sourceError = typeof message === "string" && message.match(/第 \d+ 行(?:需要填写有效的 HTTP 或 HTTPS 弹幕接口地址|的弹幕接口地址包含无法解析的查询参数)|最多配置 \d+ 个不同的弹幕源/);
-      throw new Error(sourceError?.[0] || `无法读取或保存弹幕源配置（HTTP ${response.status}）。`);
+      const concurrencyError = typeof message === "string" &&
+        message.match(/每个不同的弹幕源须对应一个并发上限|来源 \d+ 的并发上限须为 1 到 \d+ 的整数/);
+      throw new Error(sourceError?.[0] || concurrencyError?.[0] || `无法读取或保存弹幕源配置（HTTP ${response.status}）。`);
     }
     if (!data?.values) {
       throw new Error("服务器返回的弹幕源配置格式无效。");
@@ -182,6 +191,7 @@
     return {
       sources: typeof data.values.sources === "string" ? data.values.sources : "",
       mode: data.values.mode === "fallback" ? "fallback" : "merge",
+      concurrency: Array.isArray(data.values.concurrency) ? data.values.concurrency : undefined,
       native: native || data.native === true,
     };
   }
@@ -208,7 +218,7 @@
   mode.addEventListener("change", edited);
   add.addEventListener("click", () => {
     if (add.disabled) return;
-    draft.push({name: "", url: ""});
+    draft.push({name: "", url: "", concurrency: String(defaultConcurrency)});
     renderRows();
     edited();
     list.lastElementChild.querySelector(".source-url input").focus();
@@ -241,6 +251,7 @@
     event.preventDefault();
     if (save.disabled) return;
     const lines = [];
+    const concurrency = [];
     const addresses = new Map();
     for (const [index, entry] of draft.entries()) {
       const row = list.children[index];
@@ -273,6 +284,15 @@
       }
       addresses.set(normalized, index + 1);
       lines.push(name ? `${name} | ${url}` : url);
+      if (!saved.config.native) {
+        const limitInput = row.querySelector(".source-concurrency input");
+        if (!limitInput.reportValidity()) {
+          limitInput.focus();
+          showFeedback(`来源 ${index + 1} 的并发上限须为 1–${maxConcurrency} 的整数。`, "warning");
+          return;
+        }
+        concurrency.push(limitInput.valueAsNumber);
+      }
     }
 
     const csrf = document.cookie.match(/(?:^|;\s*)nova_csrf=([^;]+)/);
@@ -282,13 +302,17 @@
     showFeedback("正在保存弹幕来源…");
     try {
       const latest = await requestSettings();
-      if (latest.sources !== saved.config.sources || latest.mode !== saved.config.mode || latest.native !== saved.config.native) {
+      if (latest.sources !== saved.config.sources || latest.mode !== saved.config.mode || latest.native !== saved.config.native ||
+          JSON.stringify(latest.concurrency) !== JSON.stringify(saved.config.concurrency)) {
         conflict = true;
         throw new Error("服务器配置已被更新。当前修改已保留，可以重新载入后再编辑。");
       }
-      const {sources, mode: previousMode, native} = saved.config;
+      const {sources, mode: previousMode, concurrency: previousConcurrency, native} = saved.config;
       const patch = {sources: lines.join("\n"), mode: mode.value};
-      if (!native) patch.previous = {sources, mode: previousMode};
+      if (!native) {
+        patch.concurrency = concurrency;
+        patch.previous = {sources, mode: previousMode, concurrency: previousConcurrency};
+      }
       const data = await requestSettings({
         method: "PUT",
         headers: {"Content-Type": "application/json", "X-Nova-CSRF": csrf ? decodeURIComponent(csrf[1]) : ""},

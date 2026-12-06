@@ -19,7 +19,7 @@ func TestSourceSettingsMigrateNativeValuesAndReload(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if initial := bridge.snapshot(); initial != (sourceSettingsValues{Mode: "merge"}) {
+	if initial := bridge.snapshot(); !initial.equal(sourceSettingsValues{Mode: "merge"}) {
 		t.Fatalf("new store = %+v", initial)
 	}
 	legacy := sdk.Config{
@@ -90,7 +90,7 @@ func TestSourceSettingsHTTPUpdateRejectsStaleAndPreservesClear(t *testing.T) {
 	}
 	put(`{"sources":"","mode":"merge","previous":{"sources":"https://fixture.invalid/token","mode":"fallback"}}`, http.StatusOK)
 	final, err := openSourceSettingsStore(dir)
-	if err != nil || final.snapshot() != (sourceSettingsValues{Mode: "merge"}) {
+	if err != nil || !final.snapshot().equal(sourceSettingsValues{Mode: "merge"}) {
 		t.Fatalf("intentional clear did not survive restart, error = %v", err)
 	}
 }
@@ -108,7 +108,7 @@ func TestSourceSettingsWriteFailureRetainsActiveSettings(t *testing.T) {
 		strings.Contains(err.Error(), "token") || strings.Contains(err.Error(), dir) {
 		t.Fatalf("unexpected failing write error: %v", err)
 	}
-	if got := store.snapshot(); got != (sourceSettingsValues{Mode: "merge"}) {
+	if got := store.snapshot(); !got.equal(sourceSettingsValues{Mode: "merge"}) {
 		t.Fatalf("failed write mutated active values: %+v", got)
 	}
 	entries, err := os.ReadDir(dir)
@@ -132,7 +132,7 @@ func TestSourceSettingsMigrateDefaultsAndRejectMalformedDisk(t *testing.T) {
 		t.Fatal(err)
 	}
 	var values sourceSettingsValues
-	if json.Unmarshal(data, &values) != nil || values != (sourceSettingsValues{Mode: "merge"}) {
+	if json.Unmarshal(data, &values) != nil || !values.equal(sourceSettingsValues{Mode: "merge"}) {
 		t.Fatalf("unset native config was not snapshotted with the default: %s", data)
 	}
 	if err := os.WriteFile(location, []byte(`{"mode":"merge"}`), 0o600); err != nil {
@@ -140,5 +140,51 @@ func TestSourceSettingsMigrateDefaultsAndRejectMalformedDisk(t *testing.T) {
 	}
 	if _, err := openSourceSettingsStore(dir); err == nil || errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("malformed stored config was treated as missing: %v", err)
+	}
+}
+
+func TestSourceConcurrencySettingsPreserveLegacyAndFollowReorderedSources(t *testing.T) {
+	dir := t.TempDir()
+	legacyPath := filepath.Join(dir, legacySourceSettingsFile)
+	legacyData := []byte(`{"sources":"https://one.example\nhttps://two.example","mode":"merge"}`)
+	if err := os.WriteFile(legacyPath, legacyData, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	store, err := openSourceSettingsStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldSources, err := store.snapshot().sourceList()
+	if err != nil || len(oldSources) != 2 || oldSources[0].Concurrency != 0 || oldSources[1].Concurrency != 0 {
+		t.Fatalf("legacy sources = %+v, %v", oldSources, err)
+	}
+	var active []source
+	store.onSave = func(sources []source) { active = sources }
+	app := &plugin{sourceSettings: store}
+	host := &sdk.Host{}
+	update := func(body string, want int) {
+		t.Helper()
+		response := app.putSourceSettings(host, &sdk.Request{Body: []byte(body)})
+		if response.Status != want {
+			t.Fatalf("PUT status = %d, want %d: %s", response.Status, want, response.Body)
+		}
+	}
+	update(`{"sources":"https://two.example\nhttps://one.example","mode":"merge","concurrency":[2,8],"previous":`+string(legacyData)+`}`, http.StatusOK)
+	update(`{"sources":"https://two.example\nhttps://one.example","mode":"merge","concurrency":[3,8],"previous":`+string(legacyData)+`}`, http.StatusConflict)
+	update(`{"sources":"https://two.example\nhttps://one.example","mode":"merge","concurrency":[2,9],"previous":`+string(legacyData)+`}`, http.StatusBadRequest)
+	update(`{"sources":"https://two.example\nhttps://two.example/","mode":"merge","concurrency":[2],"previous":`+string(legacyData)+`}`, http.StatusBadRequest)
+	if len(active) != 2 || active[0].URL != "https://two.example" || active[0].Concurrency != 2 || active[1].Concurrency != 8 {
+		t.Fatalf("active sources = %+v", active)
+	}
+
+	reloaded, err := openSourceSettingsStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !store.snapshot().equal(reloaded.snapshot()) {
+		t.Fatalf("reloaded settings = %+v, want %+v", reloaded.snapshot(), store.snapshot())
+	}
+	if legacyAfterSave, err := os.ReadFile(legacyPath); err != nil || string(legacyAfterSave) != string(legacyData) {
+		t.Fatalf("legacy settings changed: %s, %v", legacyAfterSave, err)
 	}
 }
