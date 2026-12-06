@@ -1,0 +1,59 @@
+{
+  "id": "danmaku-aggregate",
+  "name": "弹幕聚合",
+  "version": "0.2.1",
+  "protocol": 1,
+  "minServerVersion": "0.17.48",
+  "description": "在「弹幕播放诊断」管理弹幕来源，为兼容播放器提供弹幕。由 0.1.4 或更早版本升级时，请先安装并启动 0.1.5 过渡版以保留来源。",
+  "page": {"title": "弹幕播放诊断", "path": "/danmaku-aggregate/"},
+  "entry": {
+    "linux/amd64": "bin/danmaku-aggregate-linux-amd64",
+    "linux/arm64": "bin/danmaku-aggregate-linux-arm64"
+  },
+  "events": ["playback.started", "playback.paused", "playback.progress"],
+  "config": [
+    {
+      "key": "accessKey",
+      "type": "secret",
+      "label": "播放器手动接入密钥（选填）",
+      "description": "用于播放器的自定义弹幕 API，直连可留空。填 16–128 位随机字母、数字、下划线或连字符。弹幕来源在左侧「弹幕播放诊断」编辑。",
+      "maxLength": 128
+    },
+    {
+      "key": "publicAccess",
+      "type": "bool",
+      "label": "允许局域网免密钥接入",
+      "description": "开启后，局域网内的播放器可直接填写 http://你的-NovaEmby-地址/api/danmu-source 取弹幕，地址里不带密钥。公网来源仍需使用带密钥的地址。",
+      "default": false
+    }
+  ],
+  "routes": [
+    {"method": "GET", "path": "/api/danmu/{id}", "auth": "user"},
+    {"method": "GET", "path": "/api/danmu/{id}/raw", "auth": "user"},
+    {"method": "GET", "path": "/api/danmu-source/{key}/api/v2/search/anime", "auth": "none"},
+    {"method": "GET", "path": "/api/danmu-source/{key}/api/v2/search/episodes", "auth": "none"},
+    {"method": "GET", "path": "/api/danmu-source/{key}/api/v2/bangumi/{animeId}", "auth": "none"},
+    {"method": "GET", "path": "/api/danmu-source/{key}/api/v2/comment/{episodeId}", "auth": "none"},
+    {"method": "POST", "path": "/api/danmu-source/{key}/api/v2/match", "auth": "none"},
+    {"method": "GET", "path": "/api/danmu-source/{key}/api/v2/version", "auth": "none"},
+    {"method": "GET", "path": "/api/danmu-source/{key}/version", "auth": "none"},
+    {"method": "GET", "path": "/api/danmu-source/api/v2/search/anime", "auth": "none"},
+    {"method": "GET", "path": "/api/danmu-source/api/v2/search/episodes", "auth": "none"},
+    {"method": "GET", "path": "/api/danmu-source/api/v2/bangumi/{animeId}", "auth": "none"},
+    {"method": "GET", "path": "/api/danmu-source/api/v2/comment/{episodeId}", "auth": "none"},
+    {"method": "POST", "path": "/api/danmu-source/api/v2/match", "auth": "none"},
+    {"method": "GET", "path": "/api/danmu-source/api/v2/version", "auth": "none"},
+    {"method": "GET", "path": "/api/danmu-source/version", "auth": "none"},
+    {"method": "GET", "path": "/danmaku-aggregate/", "auth": "admin"},
+    {"method": "GET", "path": "/danmaku-aggregate/diagnostics.css", "auth": "admin"},
+    {"method": "GET", "path": "/danmaku-aggregate/diagnostics.js", "auth": "admin"},
+    {"method": "GET", "path": "/danmaku-aggregate/sources.css", "auth": "admin"},
+    {"method": "GET", "path": "/danmaku-aggregate/sources.js", "auth": "admin"},
+    {"method": "GET", "path": "/danmaku-aggregate/gaps.css", "auth": "admin"},
+    {"method": "GET", "path": "/danmaku-aggregate/gaps.js", "auth": "admin"},
+    {"method": "GET", "path": "/danmaku-aggregate/source-settings", "auth": "admin"},
+    {"method": "PUT", "path": "/danmaku-aggregate/source-settings", "auth": "admin"},
+    {"method": "GET", "path": "/danmaku-aggregate/logs", "auth": "admin"},
+    {"method": "POST", "path": "/danmaku-aggregate/probe", "auth": "admin"}
+  ]
+}

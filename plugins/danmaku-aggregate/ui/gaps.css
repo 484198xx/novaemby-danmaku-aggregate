@@ -1,0 +1,80 @@
+.interface-gaps {
+  margin-top: 16px;
+  padding: 17px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+}
+
+.gaps-header,
+.gaps-audit-header,
+.gaps-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+}
+
+.interface-gaps h3 { margin: 0; font-size: 1rem; }
+.gaps-playback-empty,
+.gaps-playback time,
+.gaps-copy-feedback,
+.gaps-status {
+  color: var(--muted);
+  font-size: 0.9rem;
+}
+
+.gaps-playback-block { margin: 8px 0 12px; }
+.gaps-playback-empty { margin-top: 5px; }
+.gaps-playback, .gaps-list { margin: 0; padding: 0; list-style: none; }
+
+.gaps-playback li {
+  display: grid;
+  grid-template-columns: minmax(86px, 1fr) minmax(0, 4fr) auto;
+  gap: 3px 12px;
+  align-items: baseline;
+  padding: 5px 0;
+}
+
+.gaps-player-state { overflow-wrap: anywhere; }
+.gaps-audit-header { padding-top: 12px; border-top: 1px solid var(--border); }
+.gaps-actions { justify-content: flex-end; gap: 6px; }
+.gaps-status { margin: 7px 0; }
+.gaps-status[data-state="warning"] { color: var(--notice); }
+.gaps-copy-feedback { margin-top: 8px; }
+
+.gaps-columns, .gaps-list li {
+  display: grid;
+  grid-template-columns: minmax(145px, 5fr) minmax(100px, 3fr) minmax(140px, 2fr) minmax(62px, 1fr);
+  gap: 5px 10px;
+  align-items: start;
+}
+
+.gaps-columns {
+  padding: 7px 0 5px;
+  color: var(--muted);
+  font-size: 0.87rem;
+}
+
+.gaps-columns[hidden] { display: none; }
+.gaps-list li { padding: 8px 0; border-top: 1px solid var(--border); }
+.gaps-route { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 7px; min-width: 0; }
+.gaps-route b { color: var(--muted); font-size: 0.86rem; }
+.gaps-route code { overflow-wrap: anywhere; }
+.gaps-clients, .gaps-last { color: var(--muted); font-size: 0.9rem; overflow-wrap: anywhere; }
+.gaps-count { font-variant-numeric: tabular-nums; font-size: 0.9rem; }
+
+@media (max-width: 640px) {
+  .interface-gaps { padding: 13px; }
+  .gaps-columns { display: none; }
+  .gaps-list li { grid-template-columns: minmax(0, 1fr) auto; }
+  .gaps-route, .gaps-clients { grid-column: 1 / -1; }
+  .gaps-count { grid-column: 2; }
+}
+
+@media (max-width: 425px) {
+  .gaps-playback li { grid-template-columns: minmax(0, 1fr) auto; }
+  .gaps-playback time { grid-column: 2; grid-row: 1; }
+  .gaps-player-state { grid-column: 1 / -1; }
+}
