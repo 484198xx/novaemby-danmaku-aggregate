@@ -2,15 +2,17 @@
 
 弹幕聚合把 NovaEmby 的多个弹幕源收在一处。插件按电影名称和年份，或剧名、季号与集号匹配弹幕，缓存结果，再通过 NovaEmby 提供给播放器。
 
+> 当前发布使用 **0.1.8 原始安装包**，支持按用户查看弹幕请求日志。主分支保留 0.2.1 开发源码，从源码打包会生成开发版。
+
 ## 安装和配置
 
-1. 在已激活插件功能的 NovaEmby 0.17.48 或更新版本中打开「插件 → 上传安装」，上传 [`danmaku-aggregate-0.2.1.zip`](https://github.com/484198xx/novaemby-danmaku-aggregate/releases/download/danmaku-aggregate-v0.2.1/danmaku-aggregate-0.2.1.zip) 并启用。ZIP 内含 Linux amd64 和 arm64 两种入口。已有 0.1.4 或更早版本时，先完成下面的升级步骤。
+1. 在已激活插件功能的 NovaEmby 0.17.48 或更新版本中打开「插件 → 上传安装」，上传 [`danmaku-aggregate-0.1.8.zip`](https://github.com/484198xx/novaemby-danmaku-aggregate/releases/download/danmaku-aggregate-v0.1.8/danmaku-aggregate-0.1.8.zip) 并启用。ZIP 内含 Linux amd64 和 arm64 两种入口。已有 0.1.4 或更早版本时，先完成下面的升级步骤。
 2. 打开左侧「插件 → 弹幕播放诊断」，在「弹幕来源」逐个添加公益或自建的弹弹play兼容 API。名称可选，地址请保留上游需要的路径前缀和访问码。最多配置 8 个源。
 3. 选择「合并去重」或「按优先级回退」，然后保存。回退模式从上到下寻找第一个有弹幕的源。只有一个源时直接查询该源。
 
 ### 从 0.1.4 或更早版本升级
 
-1. 先上传 [`danmaku-aggregate-0.1.5.zip`](https://github.com/484198xx/novaemby-danmaku-aggregate/releases/download/danmaku-aggregate-v0.2.1/danmaku-aggregate-0.1.5.zip) 过渡版并确认正在运行。打开「弹幕播放诊断」，确认原有来源已列出且页面提示已备份旧配置。
+1. 先上传 [`danmaku-aggregate-0.1.5.zip`](https://github.com/484198xx/novaemby-danmaku-aggregate/releases/download/danmaku-aggregate-v0.1.8/danmaku-aggregate-0.1.5.zip) 过渡版并确认正在运行。打开「弹幕播放诊断」，确认原有来源已列出且页面提示已备份旧配置。
 2. 再上传当前版本。来源和策略统一在「弹幕播放诊断」管理。插件商店的「配置」页只保留播放器手动接入密钥。NovaEmby 会丢弃从配置表单移除的旧键，过渡版会先把来源和策略迁入插件数据目录。[NovaEmby 插件开发教程](https://github.com/Mzxya/novaemby-plugins/blob/main/docs/插件开发教程.md#L423-L431)
 
 插件出厂时的弹幕源列表为空。配置的是弹幕服务 API 的基础地址，例如 `https://danmaku.example.net/访问码`。这个地址下应提供诸如 `/api/v2/match` 和 `/api/v2/comment/{episodeId}` 的接口。任意视频网站链接和单个 XML 文件地址不能直接填在源列表里。
@@ -29,7 +31,7 @@ Hills Windows 请求 `GET /emby/api/danmu/{id}?option=GetJsonById`，插件返�
 
 支持「弹弹play 兼容 API」的播放器（如 Yamby / Entryway、WWPlayer）可在「弹幕来源」或「自定义弹幕 API」添加一次聚合地址，再打开弹幕开关。之后增删或更换上游源只需修改 NovaEmby 插件设置。
 
-**局域网免密钥**：在插件设置打开「允许局域网免密钥接入」，播放器填：
+**开发版局域网免密钥（0.2.0 起）**：在插件设置打开「允许局域网免密钥接入」，播放器填：
 
 ```text
 http://你的-NovaEmby-地址/api/danmu-source
@@ -37,7 +39,7 @@ http://你的-NovaEmby-地址/api/danmu-source
 
 这个入口只接受局域网来源，地址里没有秘密，之后换源或改配置都不用动播放器。公网来源会被拒绝，需要改用下面带密钥的地址。协议、端口和服务器地址照实际填写，末尾不加 `/api/v2`。NovaEmby 前面套反向代理时，来源地址可能都显示为代理地址，这种部署建议只开放带密钥的地址。
 
-**带密钥（公网或关闭开关时）**：在插件设置填写「播放器手动接入密钥」，再把以下地址填入播放器的「自定义弹幕 API」。把服务器地址和密钥替换为你的实际值。
+**0.1.8 手动接入地址**：在插件设置填写「播放器手动接入密钥」，再把以下地址填入播放器的「自定义弹幕 API」。把服务器地址和密钥替换为你的实际值。
 
 ```text
 https://你的-NovaEmby-地址/api/danmu-source/你的接入密钥
@@ -47,9 +49,9 @@ https://你的-NovaEmby-地址/api/danmu-source/你的接入密钥
 
 Yamby Android 可在「设置 → 弹幕 → Danmaku API」添加上面的地址。首次验证时，在播放中手动搜索一个已知有弹幕的作品并选中该来源。地址末尾无需加 `/api/v2`。[Yamby 接入示例](https://docs.misaka10876.top/%E5%AE%A2%E6%88%B7%E7%AB%AF%E9%85%8D%E7%BD%AE#yamby)
 
-自动匹配在 Yamby 的「设置 → 弹幕 → 弹幕匹配模式」里切换。选「剧集标题与集数」时，插件先按上游的文件名匹配，未命中再用文件名里的片名和集数重新搜索一次；选「哈希值与文件名」时哈希只对弹弹play 官方库有效，插件会把文件名、大小和匹配模式原样转给上游。改过弹幕源或重装插件后，播放器记住的旧分集 ID 会失效，在播放中重新搜索一次即可。
+开发版的自动匹配在 Yamby 的「设置 → 弹幕 → 弹幕匹配模式」里切换。选「剧集标题与集数」时，插件先按上游的文件名匹配，未命中再用文件名里的片名和集数重新搜索一次；选「哈希值与文件名」时哈希只对弹弹play 官方库有效，插件会把文件名、大小和匹配模式原样转给上游。改过弹幕源或重装插件后，播放器记住的旧分集 ID 会失效，在播放中重新搜索一次即可。
 
-## 0.2.0 变化
+## 开发版 0.2.0 变化
 
 - 新增局域网免密钥接入：打开「允许局域网免密钥接入」后，播放器填 `http://服务器地址/api/danmu-source` 即可，公网来源仍被拒绝。
 - 自动匹配在文件名未命中时，用解析出的片名和集数改走上游搜索接口，再按集号选中分集。
