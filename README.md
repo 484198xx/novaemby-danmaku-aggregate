@@ -2,7 +2,11 @@
 
 弹幕聚合把 NovaEmby 的多个弹幕源收在一处。插件按电影名称和年份，或剧名、季号与集号匹配弹幕，缓存结果，再通过 NovaEmby 提供给播放器。
 
-> 最新正式版为 [**0.1.23**](https://github.com/484198xx/novaemby-danmaku-aggregate/releases/tag/danmaku-aggregate-v0.1.23)。从源码构建正式版时，请使用 [0.1.23 标签](https://github.com/484198xx/novaemby-danmaku-aggregate/tree/danmaku-aggregate-v0.1.23)。主分支对应 0.2.1 开发版。
+> 最新正式版为 [**0.1.24**](https://github.com/484198xx/novaemby-danmaku-aggregate/releases/tag/danmaku-aggregate-v0.1.24)。从源码构建正式版时，请使用 [0.1.24 标签](https://github.com/484198xx/novaemby-danmaku-aggregate/tree/danmaku-aggregate-v0.1.24)。主分支对应 0.2.1 开发版。
+
+## 0.1.24 更新日志
+
+- 新增「快速聚合」。并发查询弹幕源，首批弹幕到达后最多再等 1 秒。晚到的弹幕合并进缓存，供下一次请求使用。
 
 ## 0.1.23 更新日志
 
@@ -36,7 +40,7 @@
 
 ## 安装和配置
 
-1. 在已激活插件功能的 NovaEmby 0.17.48 或更新版本中打开「插件 → 上传安装」，上传 [`danmaku-aggregate-0.1.23.zip`](https://github.com/484198xx/novaemby-danmaku-aggregate/releases/download/danmaku-aggregate-v0.1.23/danmaku-aggregate-0.1.23.zip) 并启用。ZIP 内含 Linux amd64 和 arm64 两种入口。已有 0.1.4 或更早版本时，先完成下面的升级步骤。
+1. 在已激活插件功能的 NovaEmby 0.17.48 或更新版本中打开「插件 → 上传安装」，上传 [`danmaku-aggregate-0.1.24.zip`](https://github.com/484198xx/novaemby-danmaku-aggregate/releases/download/danmaku-aggregate-v0.1.24/danmaku-aggregate-0.1.24.zip) 并启用。ZIP 内含 Linux amd64 和 arm64 两种入口。已有 0.1.4 或更早版本时，先完成下面的升级步骤。
 2. 打开左侧「插件 → 弹幕播放诊断」，在「弹幕来源」逐个添加公益或自建的弹弹play兼容 API。名称可选，地址请保留上游需要的路径前缀和访问码。最多配置 8 个源。
 3. 选择「合并去重」或「按优先级回退」，然后保存。回退模式从上到下寻找第一个有弹幕的源。只有一个源时直接查询该源。
 
