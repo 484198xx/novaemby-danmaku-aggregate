@@ -75,6 +75,22 @@ h2 { font-size: 1.19rem; line-height: 1.35; }
 .plugin-update[hidden] { display: none; }
 .plugin-update:hover { border-color: var(--accent); }
 .plugin-update:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.plugin-version .plugin-update-check {
+  min-height: 32px;
+  padding: 3px 8px;
+  border-radius: 6px;
+  color: var(--muted);
+}
+
+.plugin-version .plugin-update-check[aria-disabled="true"] {
+  border-color: var(--border);
+  opacity: .6;
+  cursor: default;
+}
+
+.plugin-update-status { flex-basis: 100%; text-align: end; }
+.plugin-update-status:empty { position: absolute; }
+.plugin-update-status[data-state="warning"] { color: var(--notice); }
 .embedded main { padding-top: 12px; }
 .embedded .page-header { margin-block-end: 0; }
 .embedded .plugin-version { margin-block-end: 8px; }

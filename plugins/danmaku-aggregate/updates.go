@@ -17,6 +17,7 @@ const (
 	releaseRepo      = "484198xx/novaemby-danmaku-aggregate"
 	releaseAPI       = "https://api.github.com/repos/" + releaseRepo + "/releases/latest"
 	releaseTagPrefix = "danmaku-aggregate-v"
+	updateRefreshMin = 5 * time.Second
 )
 
 var releaseHTTPClient = &http.Client{
@@ -32,14 +33,15 @@ type updateNotice struct {
 }
 
 type pluginUpdates struct {
-	mu        sync.Mutex
-	nextCheck time.Time
-	latest    updateNotice
-	err       error
+	mu          sync.Mutex
+	nextCheck   time.Time
+	nextRefresh time.Time
+	latest      updateNotice
+	err         error
 }
 
-func (p *plugin) updateStatus(h *sdk.Host, _ *sdk.Request) *sdk.Response {
-	latest, err := p.updates.check(func() (updateNotice, error) {
+func (p *plugin) updateStatus(h *sdk.Host, r *sdk.Request) *sdk.Response {
+	latest, err := p.updates.check(r.Method == http.MethodPost, func() (updateNotice, error) {
 		return fetchPublishedRelease(releaseHTTPClient, releaseAPI)
 	})
 	if err != nil {
@@ -51,10 +53,14 @@ func (p *plugin) updateStatus(h *sdk.Host, _ *sdk.Request) *sdk.Response {
 	return sdk.JSON(http.StatusOK, latest)
 }
 
-func (u *pluginUpdates) check(fetch func() (updateNotice, error)) (updateNotice, error) {
+func (u *pluginUpdates) check(refresh bool, fetch func() (updateNotice, error)) (updateNotice, error) {
 	u.mu.Lock()
 	defer u.mu.Unlock()
-	if time.Now().Before(u.nextCheck) {
+	when := u.nextCheck
+	if refresh {
+		when = u.nextRefresh
+	}
+	if time.Now().Before(when) {
 		return u.latest, u.err
 	}
 	u.latest, u.err = fetch()
@@ -62,7 +68,11 @@ func (u *pluginUpdates) check(fetch func() (updateNotice, error)) (updateNotice,
 	if u.err != nil {
 		delay = 5 * time.Minute
 	}
-	u.nextCheck = time.Now().Add(delay)
+	finished := time.Now()
+	u.nextCheck = finished.Add(delay)
+	if refresh {
+		u.nextRefresh = finished.Add(updateRefreshMin)
+	}
 	return u.latest, u.err
 }
 
@@ -73,6 +83,7 @@ func fetchPublishedRelease(client *http.Client, endpoint string) (updateNotice, 
 	}
 	req.Header.Set("Accept", "application/vnd.github+json")
 	req.Header.Set("User-Agent", "NovaEmby-Danmaku-Aggregate")
+	req.Header.Set("Cache-Control", "no-cache")
 	resp, err := client.Do(req)
 	if err != nil {
 		return updateNotice{}, err

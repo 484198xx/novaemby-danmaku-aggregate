@@ -2,6 +2,10 @@
 
 弹幕聚合把 NovaEmby 的多个弹幕源收在一处。插件按电影名称和年份，或剧名、季号与集号匹配弹幕，缓存结果，再通过 NovaEmby 提供给播放器。
 
+## 0.1.23 更新日志
+
+- 在诊断页的版本号旁添加「检查更新」。点击可立即重新查询 GitHub 并看到检查结果。
+
 ## 0.1.22 更新日志
 
 - NovaEmby 的弹幕聚合插件设置新增「启用弹幕缓存」和「弹幕缓存保留时长」。播放时获得的缓存条目到期后会自动清理。
@@ -61,13 +65,13 @@
 
 ## 安装和配置
 
-1. 在已激活插件功能的 NovaEmby 0.17.48 或更新版本中打开「插件 → 上传安装」，上传 [`danmaku-aggregate-0.1.22.zip`](https://github.com/484198xx/novaemby-danmaku-aggregate/releases/download/danmaku-aggregate-v0.1.22/danmaku-aggregate-0.1.22.zip) 并启用。ZIP 内含 Linux amd64 和 arm64 两种入口。已有 0.1.4 或更早版本时，先完成下面的升级步骤。
+1. 在已激活插件功能的 NovaEmby 0.17.48 或更新版本中打开「插件 → 上传安装」，上传 [`danmaku-aggregate-0.1.23.zip`](https://github.com/484198xx/novaemby-danmaku-aggregate/releases/download/danmaku-aggregate-v0.1.23/danmaku-aggregate-0.1.23.zip) 并启用。ZIP 内含 Linux amd64 和 arm64 两种入口。已有 0.1.4 或更早版本时，先完成下面的升级步骤。
 2. 打开左侧「插件 → 弹幕播放诊断」，在「弹幕来源」逐个添加公益或自建的弹弹play兼容 API。名称可选，地址请保留上游需要的路径前缀和访问码。最多配置 8 个源。
 3. 选择「合并去重」或「按优先级回退」，然后保存。回退模式从上到下寻找第一个有弹幕的源。只有一个源时直接查询该源。
 
 已安装 0.1.11 或更新版本时，可在「插件 → 上传安装」上传新版 ZIP，已有的弹幕源和并发设置会保留。若回退到 0.1.10，插件会读取首次保存独立并发前的来源配置。
 
-更新提示由 NovaEmby 服务端检查 GitHub，正常结果缓存 15 分钟。发布新版本时，请用 `danmaku-aggregate-vX.Y.Z` 标签，上传对应的 `danmaku-aggregate-X.Y.Z.zip` 并将该正式版标记为 Latest。页面提示会打开该发布页，下载后可手动上传安装。
+更新提示由 NovaEmby 服务端检查 GitHub，自动检查结果缓存 15 分钟。需要马上查询时，可点击版本号旁的「检查更新」。一次手动检查完成后 5 秒内再次点击，会复用刚完成的结果。发布新版本时，请用 `danmaku-aggregate-vX.Y.Z` 标签，上传对应的 `danmaku-aggregate-X.Y.Z.zip` 并将该正式版标记为 Latest。页面提示会打开该发布页，下载后可手动上传安装。
 
 ### 弹幕缓存
 

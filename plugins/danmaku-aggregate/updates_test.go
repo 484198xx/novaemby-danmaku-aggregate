@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"sync"
 	"testing"
+	"time"
 )
 
 func TestNewerRelease(t *testing.T) {
@@ -67,7 +68,7 @@ func TestPluginUpdatesSharesFailedCheck(t *testing.T) {
 	for range 8 {
 		go func() {
 			defer visitors.Done()
-			_, err := updates.check(func() (updateNotice, error) {
+			_, err := updates.check(false, func() (updateNotice, error) {
 				checks++
 				return updateNotice{}, unavailable
 			})
@@ -80,4 +81,32 @@ func TestPluginUpdatesSharesFailedCheck(t *testing.T) {
 	if checks != 1 {
 		t.Errorf("ran %d GitHub checks, want 1", checks)
 	}
+}
+
+func TestPluginUpdateManualCheckRefreshesAutomaticCache(t *testing.T) {
+	var updates pluginUpdates
+	current := updateNotice{}
+	checks := 0
+	fetch := func() (updateNotice, error) {
+		checks++
+		return current, nil
+	}
+	assertCheck := func(refresh bool, version string, wantChecks int) {
+		t.Helper()
+		got, err := updates.check(refresh, fetch)
+		if err != nil || got.LatestVersion != version || checks != wantChecks {
+			t.Fatalf("check(refresh=%t) = %+v, %v after %d lookups, want version %q after %d lookups", refresh, got, err, checks, version, wantChecks)
+		}
+	}
+	assertCheck(false, "", 1)
+	current.LatestVersion = "0.1.24"
+	assertCheck(false, "", 1)
+	assertCheck(true, "0.1.24", 2)
+	assertCheck(true, "0.1.24", 2)
+	assertCheck(false, "0.1.24", 2)
+
+	updates.nextRefresh = time.Now().Add(-time.Second)
+	current.LatestVersion = "0.1.25"
+	assertCheck(true, "0.1.25", 3)
+	assertCheck(false, "0.1.25", 3)
 }

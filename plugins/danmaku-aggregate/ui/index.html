@@ -17,11 +17,13 @@
     <header class="page-header">
       <h1 class="page-title">弹幕播放诊断</h1>
       {{if .Version}}
-      <div class="plugin-version" aria-live="polite">
+      <div class="plugin-version">
         <span id="plugin-installed-version"><span class="visually-hidden">当前版本 </span>v{{.Version}}</span>
         <a class="plugin-update" id="plugin-update" target="_blank" rel="noopener noreferrer" hidden>
           <span id="plugin-update-label"></span><span aria-hidden="true">↑</span>
         </a>
+        <button class="plugin-update-check" id="plugin-update-check" type="button">检查更新</button>
+        <p class="plugin-update-status" id="plugin-update-status" role="status"></p>
       </div>
       {{end}}
     </header>

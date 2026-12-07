@@ -661,17 +661,49 @@ async function getJSON(endpoint, options) {
   return data;
 }
 
-async function checkPluginUpdate() {
+function csrfToken() {
+  const cookie = document.cookie.match(/(?:^|;\s*)nova_csrf=([^;]+)/);
+  return cookie ? decodeURIComponent(cookie[1]) : "";
+}
+
+async function checkPluginUpdate(manual = false) {
+  const button = get("plugin-update-check");
+  if (!button || button.getAttribute("aria-disabled") === "true") return;
+
   const link = get("plugin-update");
-  if (!link) return;
+  const label = get("plugin-update-label");
+  const status = get("plugin-update-status");
+  button.setAttribute("aria-disabled", "true");
+  if (manual) {
+    status.classList.remove("visually-hidden");
+    status.removeAttribute("data-state");
+    status.textContent = "正在检查更新…";
+  }
   try {
-    const {latestVersion, releaseURL} = await getJSON("./update");
-    if (!latestVersion || !releaseURL || new URL(releaseURL).protocol !== "https:") return;
-    link.href = releaseURL;
-    get("plugin-update-label").textContent = `有更新 v${latestVersion}`;
-    link.hidden = false;
+    const options = manual ? {method: "POST", headers: {"X-Nova-CSRF": csrfToken()}} : undefined;
+    const {latestVersion, releaseURL} = await getJSON("./update", options);
+    if (latestVersion || releaseURL) {
+      if (!latestVersion || !releaseURL || new URL(releaseURL).protocol !== "https:") {
+        throw new Error("更新信息无效");
+      }
+      link.href = releaseURL;
+      label.textContent = `有更新 v${latestVersion}`;
+      link.hidden = false;
+      status.classList.add("visually-hidden");
+      status.textContent = label.textContent;
+    } else {
+      link.hidden = true;
+      link.removeAttribute("href");
+      label.textContent = "";
+      if (manual) status.textContent = "暂无更新";
+    }
   } catch {
-    // The installed version is already on the page if GitHub cannot be reached.
+    if (manual) {
+      status.dataset.state = "warning";
+      status.textContent = "暂时无法检查更新，请稍后重试。";
+    }
+  } finally {
+    button.removeAttribute("aria-disabled");
   }
 }
 
@@ -706,11 +738,9 @@ get("probe-form").addEventListener("submit", async (event) => {
   probeRequest = "";
   probeLog.hidden = true;
   try {
-    const csrfCookie = document.cookie.match(/(?:^|;\s*)nova_csrf=([^;]+)/);
-    const csrf = csrfCookie ? decodeURIComponent(csrfCookie[1]) : "";
     const data = await getJSON("./probe", {
       method: "POST",
-      headers: {"Content-Type": "application/json", "X-Nova-CSRF": csrf},
+      headers: {"Content-Type": "application/json", "X-Nova-CSRF": csrfToken()},
       body: JSON.stringify({sourceOrdinal: ordinal, fileName: get("probe-title-input").value.trim()}),
     });
     result.textContent = `来源 ${ordinal} · ${data.message}${data.commentCount ? ` 共 ${data.commentCount} 条。` : ""} 请求 #${data.requestId}`;
@@ -755,5 +785,6 @@ async function copyEntries(rows, button, label) {
 copy.addEventListener("click", () => copyEntries(entries, copy, "复制日志"));
 
 reload();
+get("plugin-update-check")?.addEventListener("click", () => checkPluginUpdate(true));
 checkPluginUpdate();
 setInterval(() => { if (!document.hidden) reload(); }, 5000);

@@ -203,6 +203,7 @@ func (p *plugin) addDiagnosticRoutes(routes map[string]sdk.HandlerFunc) {
 	}
 	routes["GET "+diagnosticPath+"logs"] = diagnosticAdmin(p.diagnosticSnapshot)
 	routes["GET "+diagnosticPath+"update"] = diagnosticAdmin(p.updateStatus)
+	routes["POST "+diagnosticPath+"update"] = diagnosticAdmin(p.updateStatus)
 	routes["POST "+diagnosticPath+"probe"] = diagnosticAdmin(p.diagnosticProbe)
 	routes["GET "+diagnosticPath+"source-settings"] = diagnosticAdmin(p.getSourceSettings)
 	routes["PUT "+diagnosticPath+"source-settings"] = diagnosticAdmin(p.putSourceSettings)
