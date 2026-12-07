@@ -1,9 +1,11 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"embed"
 	"encoding/json"
+	"html/template"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -23,6 +25,8 @@ const (
 
 //go:embed ui/*
 var diagnosticAssets embed.FS
+
+var diagnosticPage = template.Must(template.ParseFS(diagnosticAssets, "ui/index.html"))
 
 type diagnosticEntry struct {
 	At        time.Time      `json:"at"`
@@ -176,14 +180,21 @@ func (p *plugin) addDiagnosticRoutes(routes map[string]sdk.HandlerFunc) {
 		"sources.css": "text/css; charset=utf-8", "sources.js": "text/javascript; charset=utf-8",
 		"gaps.css": "text/css; charset=utf-8", "gaps.js": "text/javascript; charset=utf-8",
 	} {
-		routes["GET "+diagnosticPath+name] = diagnosticAdmin(func(_ *sdk.Host, _ *sdk.Request) *sdk.Response {
-			asset := name
-			if asset == "" {
-				asset = "index.html"
-			}
-			content, err := diagnosticAssets.ReadFile("ui/" + asset)
-			if err != nil {
-				return sdk.Status(http.StatusNotFound)
+		routes["GET "+diagnosticPath+name] = diagnosticAdmin(func(h *sdk.Host, _ *sdk.Request) *sdk.Response {
+			var content []byte
+			if name == "" {
+				var page bytes.Buffer
+				data := struct{ Version string }{Version: strings.TrimPrefix(h.Version(), "v")}
+				if err := diagnosticPage.Execute(&page, data); err != nil {
+					return sdk.Status(http.StatusInternalServerError)
+				}
+				content = page.Bytes()
+			} else {
+				var err error
+				content, err = diagnosticAssets.ReadFile("ui/" + name)
+				if err != nil {
+					return sdk.Status(http.StatusNotFound)
+				}
 			}
 			response := sdk.Bytes(http.StatusOK, contentType, content)
 			response.Header.Set("Content-Security-Policy", "default-src 'none'; style-src 'self'; script-src 'self'; img-src 'self'; connect-src 'self'; frame-ancestors 'self'; base-uri 'none'; form-action 'self'")
@@ -191,6 +202,7 @@ func (p *plugin) addDiagnosticRoutes(routes map[string]sdk.HandlerFunc) {
 		})
 	}
 	routes["GET "+diagnosticPath+"logs"] = diagnosticAdmin(p.diagnosticSnapshot)
+	routes["GET "+diagnosticPath+"update"] = diagnosticAdmin(p.updateStatus)
 	routes["POST "+diagnosticPath+"probe"] = diagnosticAdmin(p.diagnosticProbe)
 	routes["GET "+diagnosticPath+"source-settings"] = diagnosticAdmin(p.getSourceSettings)
 	routes["PUT "+diagnosticPath+"source-settings"] = diagnosticAdmin(p.putSourceSettings)

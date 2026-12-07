@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net/http"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -21,6 +22,9 @@ const (
 	rawRoute          = itemRoute + "/raw"
 	compatPrefix      = "/api/danmu-source/{key}/api/v2"
 	sourceHTTPTimeout = 12 * time.Second
+	playbackWait      = 2 * time.Second
+	senPlayerWait     = 5 * time.Second
+	maxCacheMinutes   = 30 * 24 * 60
 )
 
 var (
@@ -50,6 +54,24 @@ func readSettingsWithSources(config sdk.Config, values sourceSettingsValues) (se
 	return settings{sources: sources, mode: values.Mode, accessKey: key}, nil
 }
 
+func readCachePolicy(config sdk.Config) (enabled bool, ttl time.Duration, err error) {
+	enabled, ttl = true, aggregateCacheTTL
+	if value, exists := config["cacheEnabled"]; exists {
+		var valid bool
+		if enabled, valid = value.(bool); !valid {
+			return false, 0, errors.New("请选择是否启用弹幕缓存")
+		}
+	}
+	if _, exists := config["cacheRetentionMinutes"]; exists {
+		minutes, err := strconv.ParseInt(config.String("cacheRetentionMinutes"), 10, 64)
+		if err != nil || minutes < 1 || minutes > maxCacheMinutes {
+			return false, 0, fmt.Errorf("弹幕缓存保留时长须为 1 到 %d 分钟的整数", maxCacheMinutes)
+		}
+		ttl = time.Duration(minutes) * time.Minute
+	}
+	return enabled, ttl, nil
+}
+
 type plugin struct {
 	host           *sdk.Host
 	client         sourceClient
@@ -58,6 +80,8 @@ type plugin struct {
 	sourceSettings *sourceSettingsStore
 	playback       playbackAccess
 	diagnostics    diagnosticLog
+	updates        pluginUpdates
+	stopCache      context.CancelFunc
 }
 
 func main() {
@@ -81,6 +105,10 @@ func main() {
 }
 
 func (p *plugin) start(h *sdk.Host) error {
+	cacheEnabled, cacheTTL, err := readCachePolicy(h.Config())
+	if err != nil {
+		return err
+	}
 	saved, err := openSourceSettingsStore(h.DataDir())
 	if err != nil {
 		return err
@@ -95,7 +123,10 @@ func (p *plugin) start(h *sdk.Host) error {
 	configuration := p.settings()
 	p.client.limiter = newSourceLimiter(configuration.sources)
 	saved.onSave = p.client.limiter.configure
-	p.aggregator = newAggregator(h.DataDir(), p.client)
+	p.aggregator = newAggregatorWithCachePolicy(h.DataDir(), p.client, cacheEnabled, cacheTTL)
+	cleanupContext, stopCache := context.WithCancel(context.Background())
+	p.stopCache = stopCache
+	go p.aggregator.runCacheCleanup(cleanupContext)
 	p.compatIDs = newCompatIndex(h.DataDir())
 	trace(p.diagnostics.start(context.Background()), "plugin.start", "弹幕插件已启动", "sourceCount", len(configuration.sources), "apiEnabled", configuration.accessKey != "")
 	return nil
@@ -105,13 +136,23 @@ func (p *plugin) configure(h *sdk.Host, config sdk.Config) error {
 	if _, err := readSettings(config); err != nil {
 		return err
 	}
-	if isSourceSettingsBridge(h) {
-		return p.sourceSettings.migrate(sourceSettingsValuesFromConfig(config))
+	cacheEnabled, cacheTTL, err := readCachePolicy(config)
+	if err != nil {
+		return err
 	}
+	if isSourceSettingsBridge(h) {
+		if err := p.sourceSettings.migrate(sourceSettingsValuesFromConfig(config)); err != nil {
+			return err
+		}
+	}
+	p.aggregator.setCachePolicy(cacheEnabled, cacheTTL)
 	return nil
 }
 
 func (p *plugin) stop(h *sdk.Host) {
+	if p.stopCache != nil {
+		p.stopCache()
+	}
 	if isSourceSettingsBridge(h) && p.sourceSettings != nil {
 		if err := p.sourceSettings.migrate(sourceSettingsValuesFromConfig(h.Config())); err != nil {
 			h.Warn("停止插件时未能重新保存旧版弹幕源配置")
@@ -169,9 +210,25 @@ func (p *plugin) mediaDanmaku(h *sdk.Host, r *sdk.Request) (response *sdk.Respon
 		trace(requestContext, "media.invalid_id", "媒体 ID 无效")
 		return sdk.Status(http.StatusNotFound)
 	}
-	if !p.playback.allows(requestContext, r.User, id) {
-		trace(requestContext, "media.playback_missing", "没有收到该账号和媒体条目对应的播放事件", "itemId", id)
+	wait := playbackWait
+	if r.Route == rawRoute && requestPlayer(r) == "SenPlayer" {
+		wait = senPlayerWait
+		// Fit playback confirmation and upstream lookup within the host's 30s route timeout.
+		var cancel context.CancelFunc
+		requestContext, cancel = context.WithTimeout(requestContext, 29*time.Second)
+		defer cancel()
+	}
+	waitStarted := time.Now()
+	allowed := p.playback.allows(requestContext, r.User, id, wait)
+	waited := time.Since(waitStarted)
+	if !allowed {
+		trace(requestContext, "media.playback_missing", "没有收到该账号和媒体条目对应的播放事件",
+			"itemId", id, "elapsedMs", waited.Milliseconds(), "budgetMs", wait.Milliseconds())
 		return sdk.Status(http.StatusNotFound)
+	}
+	if waited >= playbackWait {
+		trace(requestContext, "media.playback_waited", "已收到稍后到达的播放事件",
+			"itemId", id, "elapsedMs", waited.Milliseconds(), "budgetMs", wait.Milliseconds())
 	}
 	if len(config.sources) == 0 {
 		trace(requestContext, "media.no_sources", "插件尚未配置上游弹幕源")
@@ -321,7 +378,7 @@ func (a *playbackAccess) observe(_ *sdk.Host, event sdk.Event) {
 	}
 }
 
-func (a *playbackAccess) allows(ctx context.Context, user *sdk.User, itemID string) bool {
+func (a *playbackAccess) allows(ctx context.Context, user *sdk.User, itemID string, wait time.Duration) bool {
 	if user.IsAdmin {
 		return true
 	}
@@ -330,7 +387,7 @@ func (a *playbackAccess) allows(ctx context.Context, user *sdk.User, itemID stri
 	}
 	key := playbackItem{userID: user.ID, itemID: itemID}
 	// Clients may ask for XML just before their playback-start notification is delivered.
-	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, wait)
 	defer cancel()
 	for {
 		a.mu.Lock()

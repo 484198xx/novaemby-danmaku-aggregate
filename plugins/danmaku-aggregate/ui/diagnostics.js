@@ -229,9 +229,10 @@ function requestBody(activity, timelineOpen) {
   const elapsed = end?.fields?.elapsedMs ?? probeEnd?.fields?.elapsedMs;
   const skipped = sourceSteps.findLast((row) => row.event === "aggregate.fallback.selected")?.fields?.skippedSourceCount;
   const cache = events.has("aggregate.cache.hit") ? "命中缓存"
-    : cacheWrite?.outcome === "stored" ? "已写缓存"
-      : events.has("aggregate.cache.skipped") ? "结果未缓存"
-        : !shared && events.has("aggregate.cache.miss") ? "未命中缓存" : "";
+    : events.has("aggregate.cache.disabled") ? "已关闭"
+      : cacheWrite?.outcome === "stored" ? "已写缓存"
+        : events.has("aggregate.cache.skipped") ? "结果未缓存"
+          : !shared && events.has("aggregate.cache.miss") ? "未命中缓存" : "";
   for (const [label, value] of [
     ["响应", end?.fields?.status && `HTTP ${end.fields.status}`],
     ["耗时", duration(elapsed)],
@@ -648,7 +649,7 @@ function renderSnapshot(snapshot) {
   }
   source.disabled = run.disabled = !sourceCount || testing;
   probeLog.hidden = !entries.some((row) => row.requestId === probeRequest);
-  get("api-status").textContent = snapshot.apiEnabled ? "已配置密钥" : "选填";
+  get("api-status").textContent = snapshot.apiEnabled ? "已配置密钥" : "未配置密钥";
   document.dispatchEvent(new CustomEvent("danmaku-diagnostic-snapshot", {detail: {entries}}));
 }
 
@@ -658,6 +659,20 @@ async function getJSON(endpoint, options) {
   const data = await response.json().catch(() => null);
   if (!response.ok || !data) throw new Error(data?.error || `请求失败（HTTP ${response.status}）。`);
   return data;
+}
+
+async function checkPluginUpdate() {
+  const link = get("plugin-update");
+  if (!link) return;
+  try {
+    const {latestVersion, releaseURL} = await getJSON("./update");
+    if (!latestVersion || !releaseURL || new URL(releaseURL).protocol !== "https:") return;
+    link.href = releaseURL;
+    get("plugin-update-label").textContent = `有更新 v${latestVersion}`;
+    link.hidden = false;
+  } catch {
+    // The installed version is already on the page if GitHub cannot be reached.
+  }
 }
 
 function reload() {
@@ -740,4 +755,5 @@ async function copyEntries(rows, button, label) {
 copy.addEventListener("click", () => copyEntries(entries, copy, "复制日志"));
 
 reload();
+checkPluginUpdate();
 setInterval(() => { if (!document.hidden) reload(); }, 5000);

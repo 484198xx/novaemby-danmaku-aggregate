@@ -6,8 +6,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"io"
-	"os"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -16,13 +14,9 @@ import (
 )
 
 const (
-	aggregateTimeout       = 22 * time.Second
-	aggregateCacheTTL      = 12 * time.Hour
-	aggregateEmptyCacheTTL = 15 * time.Minute
-	aggregateCacheEntries  = 256
-	aggregateCacheBytes    = 64 << 20
-	aggregateCacheFileSize = 4 << 20
-	aggregateCommentLimit  = 20000
+	aggregateTimeout      = 22 * time.Second
+	aggregateCommentLimit = 20000
+	fallbackUnknownPhase  = 1500 * time.Millisecond
 )
 
 var errSourcesUnavailable = errors.New("all danmaku sources failed")
@@ -30,10 +24,13 @@ var errSourcesUnavailable = errors.New("all danmaku sources failed")
 type aggregator struct {
 	client   sourceClient
 	cacheDir string
+	timings  sourceTimings
 
-	mu       sync.Mutex
-	inflight map[string]*aggregateFlight
-	cacheMu  sync.Mutex
+	mu           sync.Mutex
+	inflight     map[string]*aggregateFlight
+	cacheMu      sync.RWMutex
+	cacheEnabled bool
+	cacheTTL     time.Duration
 }
 
 type aggregateFlight struct {
@@ -44,15 +41,16 @@ type aggregateFlight struct {
 	err         error
 }
 
-type aggregateCacheEntry struct {
-	ExpiresAt time.Time `json:"expiresAt"`
-	Comments  []comment `json:"comments"`
+func newAggregator(dataDir string, client sourceClient) *aggregator {
+	return newAggregatorWithCachePolicy(dataDir, client, true, aggregateCacheTTL)
 }
 
-func newAggregator(dataDir string, client sourceClient) *aggregator {
+func newAggregatorWithCachePolicy(dataDir string, client sourceClient, enabled bool, ttl time.Duration) *aggregator {
 	a := &aggregator{
-		client:   client,
-		inflight: make(map[string]*aggregateFlight),
+		client:       client,
+		inflight:     make(map[string]*aggregateFlight),
+		cacheEnabled: enabled,
+		cacheTTL:     ttl,
 	}
 	if dataDir != "" {
 		a.cacheDir = filepath.Join(dataDir, "aggregate-cache-v1")
@@ -77,13 +75,18 @@ func (a *aggregator) resolveSeed(ctx context.Context, sources []source, mode, fi
 	}
 	key := aggregateCacheKey(sources, mode, fileName, seedSource, seedID)
 	lookupStarted := time.Now()
-	if comments, found := a.readCache(key); found {
+	comments, cacheStatus := a.readCache(key)
+	switch cacheStatus {
+	case cacheHit:
 		trace(ctx, "aggregate.cache.hit", "读取弹幕缓存", "commentCount", len(comments),
 			"elapsedMs", time.Since(lookupStarted).Milliseconds())
 		return comments, nil
+	case cacheDisabled:
+		trace(ctx, "aggregate.cache.disabled", "弹幕缓存已关闭")
+	case cacheMiss:
+		trace(ctx, "aggregate.cache.miss", "弹幕缓存未命中", "sourceCount", len(sources),
+			"elapsedMs", time.Since(lookupStarted).Milliseconds())
 	}
-	trace(ctx, "aggregate.cache.miss", "弹幕缓存未命中", "sourceCount", len(sources),
-		"elapsedMs", time.Since(lookupStarted).Milliseconds())
 
 	request, _ := ctx.Value(diagnosticContextKey{}).(diagnosticRequest)
 	a.mu.Lock()
@@ -122,7 +125,8 @@ func (a *aggregator) runFlight(ctx context.Context, flight *aggregateFlight, key
 	}()
 	// A prior request may have populated the cache between the caller's read and lock.
 	lookupStarted := time.Now()
-	if comments, found := a.readCache(key); found {
+	comments, cacheStatus := a.readCache(key)
+	if cacheStatus == cacheHit {
 		trace(ctx, "aggregate.cache.hit", "读取刚写入的弹幕缓存", "commentCount", len(comments),
 			"elapsedMs", time.Since(lookupStarted).Milliseconds())
 		flight.comments = comments
@@ -135,9 +139,13 @@ func (a *aggregator) runFlight(ctx context.Context, flight *aggregateFlight, key
 	if err == nil && complete {
 		writeStarted := time.Now()
 		outcome := a.writeCache(key, comments)
-		trace(ctx, "aggregate.cache.write", "弹幕缓存写入结果", "outcome", outcome,
-			"commentCount", len(comments), "elapsedMs", time.Since(writeStarted).Milliseconds())
-	} else if err == nil {
+		if outcome != "disabled" {
+			trace(ctx, "aggregate.cache.write", "弹幕缓存写入结果", "outcome", outcome,
+				"commentCount", len(comments), "elapsedMs", time.Since(writeStarted).Milliseconds())
+		} else if cacheStatus != cacheDisabled {
+			trace(ctx, "aggregate.cache.disabled", "弹幕缓存已关闭")
+		}
+	} else if err == nil && cacheStatus != cacheDisabled {
 		trace(ctx, "aggregate.cache.skipped", "有弹幕源未完成，本次结果不写缓存")
 	}
 }
@@ -159,14 +167,14 @@ func (a *aggregator) fetch(ctx context.Context, sources []source, mode, fileName
 			order = append(order, index)
 		}
 	}
-	fetchOne := func(ctx context.Context, position, index int) aggregateSourceResult {
+	fetchOne := func(sourceCtx context.Context, position, index int) aggregateSourceResult {
 		// Upstream client errors contain fixed descriptions and numeric status codes.
 		ordinal := index + 1
 		upstream := sources[index]
 		queueStarted := time.Now()
-		release, err := a.client.limiter.acquire(ctx, upstream.URL)
+		release, err := a.client.limiter.acquire(sourceCtx, upstream.URL)
 		if err != nil {
-			trace(ctx, "aggregate.source.skipped", "等候上游请求名额时已结束",
+			trace(sourceCtx, "aggregate.source.skipped", "等候上游请求名额时已结束",
 				"sourceOrdinal", ordinal, "elapsedMs", time.Since(queueStarted).Milliseconds(), "error", err.Error())
 			return aggregateSourceResult{index: position, err: err}
 		}
@@ -177,40 +185,60 @@ func (a *aggregator) fetch(ctx context.Context, sources []source, mode, fileName
 		id := seedID
 		if index != seedSource {
 			// Keep part of the source budget for reading comments after a successful match.
-			remaining := remainingAggregateBudget(ctx)
+			remaining := remainingAggregateBudget(sourceCtx)
 			matchBudget := min(sourceHTTPTimeout, remaining-remaining/4)
-			matchContext, cancelMatch := context.WithTimeout(ctx, matchBudget)
-			trace(ctx, "aggregate.match.started", "开始匹配弹幕剧集", "sourceOrdinal", ordinal,
+			if mode == "fallback" {
+				estimate, _ := a.timings.budget(upstream.URL)
+				matchBudget = max(matchBudget, min(estimate, remaining-remaining/8))
+			}
+			matchContext, cancelMatch := context.WithTimeout(sourceCtx, matchBudget)
+			trace(sourceCtx, "aggregate.match.started", "开始匹配弹幕剧集", "sourceOrdinal", ordinal,
 				"budgetMs", matchBudget.Milliseconds())
 			matchStarted := time.Now()
 			matchedID, found, err := client.match(matchContext, upstream, fileName)
 			cancelMatch()
-			elapsed := time.Since(matchStarted).Milliseconds()
+			matchElapsed := time.Since(matchStarted)
+			a.timings.observe(upstream.URL, false, matchElapsed, err)
+			elapsed := matchElapsed.Milliseconds()
 			if err != nil {
-				trace(ctx, "aggregate.match.error", "匹配弹幕剧集失败", "sourceOrdinal", ordinal,
+				trace(sourceCtx, "aggregate.match.error", "匹配弹幕剧集失败", "sourceOrdinal", ordinal,
 					"elapsedMs", elapsed, "error", err.Error())
 				return aggregateSourceResult{index: position, err: err}
 			}
-			trace(ctx, "aggregate.match.result", "弹幕剧集匹配完成", "sourceOrdinal", ordinal,
+			trace(sourceCtx, "aggregate.match.result", "弹幕剧集匹配完成", "sourceOrdinal", ordinal,
 				"matched", found, "elapsedMs", elapsed)
 			if !found {
 				return aggregateSourceResult{index: position}
 			}
 			id = matchedID
 		} else {
-			trace(ctx, "aggregate.match.skipped", "沿用已选弹幕剧集", "sourceOrdinal", ordinal,
+			trace(sourceCtx, "aggregate.match.skipped", "沿用已选弹幕剧集", "sourceOrdinal", ordinal,
 				"reason", "selected_episode", "elapsedMs", 0)
 		}
-		trace(ctx, "aggregate.comments.started", "开始读取上游弹幕", "sourceOrdinal", ordinal,
-			"budgetMs", min(sourceHTTPTimeout, remainingAggregateBudget(ctx)).Milliseconds())
+		readCtx := sourceCtx
+		if mode == "fallback" && index != seedSource && position+1 < len(order) {
+			// Allocate the read from the remaining request budget after matching.
+			remaining := remainingAggregateBudget(ctx)
+			reserve := a.fallbackReserve(sources, order[position+1:], remaining)
+			budget := min(sourceHTTPTimeout, remaining-reserve)
+			if budget > remainingAggregateBudget(sourceCtx) {
+				var cancelRead context.CancelFunc
+				readCtx, cancelRead = context.WithTimeout(ctx, budget)
+				defer cancelRead()
+			}
+		}
+		trace(readCtx, "aggregate.comments.started", "开始读取上游弹幕", "sourceOrdinal", ordinal,
+			"budgetMs", min(sourceHTTPTimeout, remainingAggregateBudget(readCtx)).Milliseconds())
 		commentsStarted := time.Now()
-		comments, err := client.comments(ctx, upstream, id, ordinal)
-		elapsed := time.Since(commentsStarted).Milliseconds()
+		comments, err := client.comments(readCtx, upstream, id, ordinal)
+		readElapsed := time.Since(commentsStarted)
+		a.timings.observe(upstream.URL, true, readElapsed, err)
+		elapsed := readElapsed.Milliseconds()
 		if err != nil {
-			trace(ctx, "aggregate.comments.error", "读取上游弹幕失败", "sourceOrdinal", ordinal,
+			trace(readCtx, "aggregate.comments.error", "读取上游弹幕失败", "sourceOrdinal", ordinal,
 				"elapsedMs", elapsed, "error", err.Error())
 		} else {
-			trace(ctx, "aggregate.comments.result", "上游弹幕读取完成", "sourceOrdinal", ordinal,
+			trace(readCtx, "aggregate.comments.result", "上游弹幕读取完成", "sourceOrdinal", ordinal,
 				"commentCount", len(comments), "elapsedMs", elapsed)
 		}
 		return aggregateSourceResult{index: position, comments: comments, err: err}
@@ -237,8 +265,13 @@ func (a *aggregator) fetch(ctx context.Context, sources []source, mode, fileName
 			if ctx.Err() != nil {
 				break
 			}
-			// Share the remaining time so a slow source cannot exhaust later candidates' budget.
-			budget := remainingAggregateBudget(ctx) / time.Duration(len(order)-position)
+			remaining := remainingAggregateBudget(ctx)
+			budget := remaining / time.Duration(len(order)-position)
+			if index != seedSource && position+1 < len(order) {
+				match, read := a.timings.budget(sources[index].URL)
+				reserve := a.fallbackReserve(sources, order[position+1:], remaining)
+				budget = max(budget, min(match+read, remaining-reserve))
+			}
 			trace(ctx, "aggregate.fallback.attempt", "尝试优先级队列中的弹幕源",
 				"sourceOrdinal", index+1, "budgetMs", budget.Milliseconds())
 			sourceContext, cancel := context.WithTimeout(ctx, budget)
@@ -281,6 +314,21 @@ collect:
 		}
 	}
 	return finish(groups, successes == len(order))
+}
+
+func (a *aggregator) fallbackReserve(sources []source, order []int, remaining time.Duration) time.Duration {
+	var reserve time.Duration
+	for _, index := range order {
+		match, read := a.timings.budget(sources[index].URL)
+		if match == 0 {
+			match = fallbackUnknownPhase
+		}
+		if read == 0 {
+			read = fallbackUnknownPhase
+		}
+		reserve += match + read
+	}
+	return min(remaining/2, reserve)
 }
 
 func remainingAggregateBudget(ctx context.Context) time.Duration {
@@ -333,96 +381,4 @@ func aggregateCacheKey(sources []source, mode, fileName string, seedSource int, 
 	}{sources, mode, fileName, seedSource, seedID})
 	sum := sha256.Sum256(key)
 	return hex.EncodeToString(sum[:])
-}
-
-func (a *aggregator) readCache(key string) ([]comment, bool) {
-	if a.cacheDir == "" {
-		return nil, false
-	}
-	file, err := os.Open(filepath.Join(a.cacheDir, key+".json"))
-	if err != nil {
-		return nil, false
-	}
-	defer file.Close()
-	data, err := io.ReadAll(io.LimitReader(file, aggregateCacheFileSize+1))
-	if err != nil || len(data) > aggregateCacheFileSize {
-		return nil, false
-	}
-	var entry aggregateCacheEntry
-	if json.Unmarshal(data, &entry) != nil || !time.Now().Before(entry.ExpiresAt) || entry.Comments == nil || len(entry.Comments) > aggregateCommentLimit {
-		return nil, false
-	}
-	return entry.Comments, true
-}
-
-func (a *aggregator) writeCache(key string, comments []comment) string {
-	if a.cacheDir == "" {
-		return "disabled"
-	}
-	ttl := aggregateCacheTTL
-	if len(comments) == 0 {
-		ttl = aggregateEmptyCacheTTL
-	}
-	data, err := json.Marshal(aggregateCacheEntry{
-		ExpiresAt: time.Now().Add(ttl),
-		Comments:  comments,
-	})
-	if err != nil {
-		return "encode_error"
-	}
-	if len(data) > aggregateCacheFileSize {
-		return "entry_too_large"
-	}
-
-	a.cacheMu.Lock()
-	defer a.cacheMu.Unlock()
-	if os.MkdirAll(a.cacheDir, 0o700) != nil {
-		return "directory_error"
-	}
-	file, err := os.CreateTemp(a.cacheDir, ".aggregate-*.tmp")
-	if err != nil {
-		return "create_error"
-	}
-	defer os.Remove(file.Name())
-	_, writeErr := file.Write(data)
-	closeErr := file.Close()
-	if writeErr != nil || closeErr != nil {
-		return "write_error"
-	}
-	if os.Rename(file.Name(), filepath.Join(a.cacheDir, key+".json")) != nil {
-		return "rename_error"
-	}
-	a.pruneCache()
-	return "stored"
-}
-
-func (a *aggregator) pruneCache() {
-	entries, err := os.ReadDir(a.cacheDir)
-	if err != nil {
-		return
-	}
-	expiredBefore := time.Now().Add(-aggregateCacheTTL)
-	files := make([]os.FileInfo, 0, len(entries))
-	for _, entry := range entries {
-		if !entry.Type().IsRegular() || len(entry.Name()) != 64+len(".json") || !strings.HasSuffix(entry.Name(), ".json") {
-			continue
-		}
-		info, err := entry.Info()
-		if err != nil {
-			continue
-		}
-		if info.ModTime().Before(expiredBefore) || info.Size() > aggregateCacheFileSize {
-			_ = os.Remove(filepath.Join(a.cacheDir, info.Name()))
-			continue
-		}
-		files = append(files, info)
-	}
-	sort.Slice(files, func(i, j int) bool { return files[i].ModTime().After(files[j].ModTime()) })
-	var size int64
-	for index, file := range files {
-		size += file.Size()
-		if index >= aggregateCacheEntries || size > aggregateCacheBytes {
-			_ = os.Remove(filepath.Join(a.cacheDir, file.Name()))
-		}
-	}
 }

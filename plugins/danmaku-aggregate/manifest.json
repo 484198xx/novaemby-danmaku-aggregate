@@ -1,7 +1,7 @@
 {
   "id": "danmaku-aggregate",
   "name": "弹幕聚合",
-  "version": "0.1.17",
+  "version": "0.1.22",
   "protocol": 1,
   "minServerVersion": "0.17.48",
   "description": "在「弹幕播放诊断」管理弹幕来源，为兼容播放器提供弹幕。由 0.1.4 或更早版本升级时，请先安装并启动 0.1.5 过渡版以保留来源。",
@@ -18,6 +18,22 @@
       "label": "播放器手动接入密钥（选填）",
       "description": "用于播放器的自定义弹幕 API，直连可留空。填 16–128 位随机字母、数字、下划线或连字符。弹幕来源在左侧「弹幕播放诊断」编辑。",
       "maxLength": 128
+    },
+    {
+      "key": "cacheEnabled",
+      "type": "bool",
+      "label": "启用弹幕缓存",
+      "description": "关闭时直接向弹幕源查询。已有缓存到期后自动清理。",
+      "default": true
+    },
+    {
+      "key": "cacheRetentionMinutes",
+      "type": "int",
+      "label": "弹幕缓存保留时长（分钟）",
+      "description": "从写入缓存开始计算。默认 720 分钟（12 小时），到期后自动删除。",
+      "default": 720,
+      "min": 1,
+      "max": 43200
     }
   ],
   "routes": [
@@ -40,6 +56,7 @@
     {"method": "GET", "path": "/danmaku-aggregate/source-settings", "auth": "admin"},
     {"method": "PUT", "path": "/danmaku-aggregate/source-settings", "auth": "admin"},
     {"method": "GET", "path": "/danmaku-aggregate/logs", "auth": "admin"},
+    {"method": "GET", "path": "/danmaku-aggregate/update", "auth": "admin"},
     {"method": "POST", "path": "/danmaku-aggregate/probe", "auth": "admin"}
   ]
 }

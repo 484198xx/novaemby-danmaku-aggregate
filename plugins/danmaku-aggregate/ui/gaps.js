@@ -18,37 +18,41 @@
   root.classList.add("interface-gaps");
   root.innerHTML = `
     <div class="gaps-header">
-      <div>
-        <h2 id="interface-gaps-title">播放器诊断</h2>
-      </div>
+      <h2 id="interface-gaps-title">播放器诊断</h2>
       <button class="gaps-refresh" type="button">刷新诊断</button>
     </div>
     <div class="gaps-playback-block">
       <p class="gaps-playback-empty">等待读取播放诊断…</p>
       <ul class="gaps-playback" aria-label="各播放器最近活动"></ul>
     </div>
-    <div class="gaps-audit-header">
-      <h3>接口缺口</h3>
-      <div class="gaps-actions">
-        <label class="visually-hidden" for="gaps-scope">接口统计范围</label>
-        <select class="gaps-scope" id="gaps-scope" disabled>
-          <option value="danmaku">弹幕相关</option>
-          <option value="all">全部接口</option>
-        </select>
-        <button class="gaps-copy" type="button" disabled>复制诊断</button>
+    <details class="gaps-audit">
+      <summary class="gaps-audit-header">
+        <span>接口缺口</span>
+        <span class="gaps-audit-summary">读取中</span>
+      </summary>
+      <div class="gaps-audit-body">
+        <div class="gaps-actions">
+          <label class="visually-hidden" for="gaps-scope">接口统计范围</label>
+          <select class="gaps-scope" id="gaps-scope" disabled>
+            <option value="danmaku">弹幕相关</option>
+            <option value="all">全部接口</option>
+          </select>
+          <button class="gaps-copy" type="button" disabled>复制诊断</button>
+        </div>
+        <p class="gaps-status" role="status">正在读取宿主接口统计…</p>
+        <div class="gaps-columns" aria-hidden="true" hidden>
+          <span>方法与路径</span><span>客户端</span><span>接口最后触发</span><span>总次数</span>
+        </div>
+        <ul class="gaps-list" aria-label="宿主未实现接口记录"></ul>
+        <p class="gaps-copy-feedback" role="status" hidden></p>
       </div>
-    </div>
-    <p class="gaps-status" role="status" aria-live="polite">正在读取宿主接口统计…</p>
-    <div class="gaps-columns" aria-hidden="true" hidden>
-      <span>方法与路径</span><span>客户端</span><span>接口最后触发</span><span>总次数</span>
-    </div>
-    <ul class="gaps-list" aria-label="宿主未实现接口记录"></ul>
-    <p class="gaps-copy-feedback" role="status" aria-live="polite" hidden></p>`;
+    </details>`;
 
   const find = (selector) => root.querySelector(selector);
   const refresh = find(".gaps-refresh");
   const copy = find(".gaps-copy");
   const scope = find(".gaps-scope");
+  const auditSummary = find(".gaps-audit-summary");
   const status = find(".gaps-status");
   const list = find(".gaps-list");
   let recent = [];
@@ -169,15 +173,16 @@
   }
 
   function recentText(recentRow) {
-    const {client, play, request, status: requestStatus} = recentRow;
+    const {request, status: requestStatus} = recentRow;
     if (request) {
       const http = requestStatus ? ` · HTTP ${requestStatus}` : "";
-      const note = play && !request.itemId ? " · 同客户端" : "";
-      return `插件收到请求 ${clock.format(request.at)}${http}${note}`;
+      const note = recentRow.play && !request.itemId ? " · 同客户端" : "";
+      return `已收到弹幕请求 ${clock.format(request.at)}${http}${note}`;
     }
+    const {client, play} = recentRow;
     const hasAudit = loaded && !loadError && audit.some((row) => row.related && row.players.has(client) &&
-      (!row.itemId || row.itemId === play.itemId));
-    return hasAudit ? "暂未捕获弹幕请求 · 宿主曾记录该客户端的弹幕接口" : "暂未捕获弹幕请求";
+      (!row.itemId || row.itemId === play?.itemId));
+    return hasAudit ? "暂未捕获弹幕请求，宿主曾记录该客户端的弹幕接口" : "暂未捕获弹幕请求";
   }
 
   function renderPlayback() {
@@ -188,12 +193,38 @@
       const item = document.createElement("li");
       const client = document.createElement("strong");
       client.textContent = row.client;
-      const state = document.createElement("span");
+      const state = document.createElement("div");
       state.className = "gaps-player-state";
-      state.textContent = recentText(row);
+      if (row.request) {
+        const received = document.createElement("span");
+        received.textContent = "已收到弹幕请求";
+        state.append(received);
+        const requestedAt = document.createElement("time");
+        requestedAt.className = "gaps-request-time";
+        requestedAt.dateTime = new Date(row.request.at).toISOString();
+        requestedAt.textContent = clock.format(row.request.at);
+        state.append(requestedAt);
+        if (row.status) {
+          const http = document.createElement("span");
+          http.className = "gaps-http-status";
+          http.textContent = `HTTP ${row.status}`;
+          http.dataset.state = row.status >= 400 ? "warning" : row.status >= 200 && row.status < 300 ? "success" : "";
+          state.append(http);
+        }
+        if (row.play && !row.request.itemId) {
+          const note = document.createElement("span");
+          note.className = "gaps-request-note";
+          note.textContent = "同客户端";
+          state.append(note);
+        }
+      } else {
+        state.classList.add("gaps-no-request");
+        state.textContent = recentText(row);
+      }
       item.append(client, state);
       if (row.play) {
         const at = document.createElement("time");
+        at.className = "gaps-play-time";
         at.dateTime = new Date(row.play.at).toISOString();
         at.textContent = `开播 ${clock.format(row.play.at)}`;
         item.append(at);
@@ -209,14 +240,18 @@
     find(".gaps-columns").hidden = !visible.length;
     scope.disabled = !loaded;
     copy.disabled = !visible.length && !recent.length;
-    status.dataset.state = loadError ? "warning" : "";
+    auditSummary.dataset.state = status.dataset.state = loadError ? "warning" : "";
     if (loadError) {
+      auditSummary.textContent = "读取失败";
       status.textContent = loadError + (visible.length ? " 下方保留上次读取的记录。" : "");
     } else if (pending) {
+      auditSummary.textContent = "读取中";
       status.textContent = "正在读取宿主接口统计…";
     } else if (!visible.length) {
+      auditSummary.textContent = "暂无记录";
       status.textContent = scope.value === "all" ? "宿主暂未记录未实现接口。" : "宿主暂未记录弹幕相关的未实现接口。";
     } else {
+      auditSummary.textContent = `${filtered.length} 条记录`;
       const range = filtered.length > maxRows ? `显示最近 ${maxRows} 条，共 ${filtered.length} 条。` : "";
       status.textContent = `${range}统计可能包含升级前的调用。复制时会隐藏查询参数和密钥。`;
     }

@@ -14,32 +14,49 @@
 </head>
 <body>
   <main>
-    <h1 class="page-title">弹幕播放诊断</h1>
+    <header class="page-header">
+      <h1 class="page-title">弹幕播放诊断</h1>
+      {{if .Version}}
+      <div class="plugin-version" aria-live="polite">
+        <span id="plugin-installed-version"><span class="visually-hidden">当前版本 </span>v{{.Version}}</span>
+        <a class="plugin-update" id="plugin-update" target="_blank" rel="noopener noreferrer" hidden>
+          <span id="plugin-update-label"></span><span aria-hidden="true">↑</span>
+        </a>
+      </div>
+      {{end}}
+    </header>
 
     <section id="source-manager" aria-labelledby="source-manager-title"></section>
 
-    <details class="probe section-disclosure" id="source-probe">
-      <summary>单源测试</summary>
-      <form id="probe-form">
-        <label>弹幕源
-          <select id="probe-source" required disabled><option value="">等待加载</option></select>
-        </label>
-        <label>片名或文件名
-          <input id="probe-title-input" maxlength="180" placeholder="例如 作品名 S01E02" required>
-        </label>
-        <button class="primary" id="probe-run" disabled>测试弹幕源</button>
-      </form>
-      <div class="probe-feedback">
-        <p id="probe-result" class="probe-result" role="status" hidden></p>
-        <button id="probe-log" type="button" hidden>查看本次日志</button>
-      </div>
-    </details>
+    <div class="diagnostic-tools">
+      <details class="probe" id="source-probe">
+        <summary><span>单源测试</span></summary>
+        <div class="source-tool-body">
+          <form id="probe-form">
+            <label>弹幕源
+              <select id="probe-source" required disabled><option value="">等待加载</option></select>
+            </label>
+            <label>片名或文件名
+              <input id="probe-title-input" maxlength="180" placeholder="例如 作品名 S01E02" required>
+            </label>
+            <button class="primary" id="probe-run" disabled>测试弹幕源</button>
+          </form>
+          <div class="probe-feedback">
+            <p id="probe-result" class="probe-result" role="status" hidden></p>
+            <button id="probe-log" type="button" hidden>查看本次日志</button>
+          </div>
+        </div>
+      </details>
 
-    <details class="player-help section-disclosure">
-      <summary>播放器手动接入 <span id="api-status" class="detail-status"></span></summary>
-      <p>Hills 等直连播放器通过 NovaEmby 取弹幕。Yamby 等使用「自定义弹幕 API」时，请先在「插件设置」填写手动接入密钥，再把下面的聚合地址填进播放器。</p>
-      <code>https://你的-NovaEmby-地址/api/danmu-source/你的接入密钥</code>
-    </details>
+      <details class="player-help">
+        <summary><span>播放器手动接入</span><span id="api-status" class="detail-status"></span></summary>
+        <div class="source-tool-body">
+          <p>Hills、SenPlayer 和 Rex 打开弹幕开关即可通过 NovaEmby 取弹幕。</p>
+          <p>使用 Yamby 等播放器的「自定义弹幕 API」时，先在「插件设置」配置手动接入密钥，再将聚合地址填入播放器。</p>
+          <code>https://你的-NovaEmby-地址/api/danmu-source/你的接入密钥</code>
+        </div>
+      </details>
+    </div>
 
     <section id="interface-gaps" aria-labelledby="interface-gaps-title"></section>
 

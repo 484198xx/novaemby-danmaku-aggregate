@@ -12,7 +12,7 @@
     <div class="source-heading">
       <div class="source-title">
         <h2 id="source-manager-title">弹幕来源</h2>
-        <p id="source-address-note">填写弹弹play兼容地址（含 Danmu API），例如 <code>https://你的服务域名/访问码</code>，可带 <code>/api/v2</code>。</p>
+        <p id="source-address-note">支持弹弹play 兼容地址，例如 <code>https://你的服务域名/访问码</code>。</p>
       </div>
       <div class="source-tools">
         <span class="source-count"></span>
@@ -22,7 +22,16 @@
     <form class="source-form" novalidate>
       <fieldset class="source-fields" disabled>
         <legend class="visually-hidden">弹幕源与聚合策略</legend>
-        <ol class="source-list" aria-label="弹幕源顺序"></ol>
+        <div class="source-table" hidden>
+          <div class="source-columns" aria-hidden="true">
+            <span>顺序</span>
+            <span>名称 <small>选填</small></span>
+            <span>API 基础地址</span>
+            <span class="source-limit-column" title="此来源可同时处理的请求数（1–8）">并发上限</span>
+            <span>操作</span>
+          </div>
+          <ol class="source-list" role="list" aria-label="弹幕源顺序"></ol>
+        </div>
         <p class="source-empty" hidden>尚未配置弹幕来源。</p>
         <div class="source-preferences">
           <label class="source-mode">聚合策略
@@ -46,13 +55,16 @@
     <template class="source-row-template">
       <li class="source-row">
         <span class="source-position" aria-hidden="true"></span>
-        <label class="source-name">名称（选填）
+        <label class="source-name">
+          <span class="source-field-label">名称 <small>选填</small></span>
           <input type="text" placeholder="例如 自建弹幕" autocomplete="off">
         </label>
-        <label class="source-url">API 基础地址
+        <label class="source-url">
+          <span class="source-field-label">API 基础地址</span>
           <input type="url" aria-describedby="source-address-note" autocomplete="off" spellcheck="false" required>
         </label>
-        <label class="source-concurrency" title="此来源可同时处理的请求数（1–8）">并发上限
+        <label class="source-concurrency" title="此来源可同时处理的请求数（1–8）">
+          <span class="source-field-label">并发上限</span>
           <input type="number" min="1" max="${maxConcurrency}" step="1" inputmode="numeric" required>
         </label>
         <div class="source-row-actions">
@@ -66,6 +78,7 @@
   const find = (selector) => root.querySelector(selector);
   const form = find(".source-form");
   const fields = find(".source-fields");
+  const table = find(".source-table");
   const list = find(".source-list");
   const mode = find(".source-mode select");
   const add = find(".source-add");
@@ -146,6 +159,7 @@
       rows.append(row);
     });
     list.replaceChildren(rows);
+    table.hidden = draft.length === 0;
     find(".source-empty").hidden = !saved || draft.length > 0;
     updateControls();
   }
@@ -159,6 +173,7 @@
       return {...entry, concurrency: String(config.concurrency?.[index] ?? defaultConcurrency)};
     });
     saved = {config, sources, mode: config.mode};
+    root.toggleAttribute("data-native", config.native);
     draft = saved.sources.map((entry) => ({...entry}));
     mode.value = saved.mode;
     conflict = false;
