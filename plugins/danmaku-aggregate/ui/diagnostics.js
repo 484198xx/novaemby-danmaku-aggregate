@@ -25,6 +25,7 @@ const fieldNames = {
   apiEnabled: "自定义 API", format: "格式", resultCount: "结果数", operation: "操作",
   seasonKnown: "有季号", episodeKnown: "有集号", timely: "按时完成", count: "数量",
 };
+const modeLabels = {merge: "合并去重", fallback: "优先级回退", progressive: "快速聚合"};
 
 let entries = [];
 let entriesSignature = "";
@@ -67,7 +68,7 @@ function formattedFields(fields = {}, omitted = detailOnly) {
     .map(([name, value]) => {
       if (value === true) value = "是";
       if (value === false) value = "否";
-      if (name === "mode") value = value === "merge" ? "合并" : "回退";
+      if (name === "mode" && Object.hasOwn(modeLabels, value)) value = modeLabels[value];
       if (name === "format" && value === "emby-json") value = "Emby 分组 JSON";
       return `${fieldNames[name] || name} ${value}`;
     }).join(" · ");
@@ -236,7 +237,7 @@ function requestBody(activity, timelineOpen) {
   for (const [label, value] of [
     ["响应", end?.fields?.status && `HTTP ${end.fields.status}`],
     ["耗时", duration(elapsed)],
-    ["策略", mode === "merge" ? "合并去重" : mode === "fallback" ? "优先级回退" : ""],
+    ["策略", Object.hasOwn(modeLabels, mode) ? modeLabels[mode] : ""],
     ["查询", shared && "共用同片查询"],
     ["缓存", cache],
     ["来源", steps[0].event === "plugin.start" && Number.isInteger(fields.sourceCount) && `${fields.sourceCount} 个已配置`],
@@ -262,7 +263,8 @@ function requestBody(activity, timelineOpen) {
   }
 
   const aggregateFinished = sourceSteps.some((row) => row.event === "aggregate.completed" || row.event === "aggregate.failed");
-  const sources = sourceResults(sourceSteps, Boolean(aggregateFinished || (!owner && (end || probeEnd))));
+  const requestFinished = !owner && mode !== "progressive" && (end || probeEnd);
+  const sources = sourceResults(sourceSteps, Boolean(aggregateFinished || requestFinished));
   if (sources.length) {
     const list = element("ul", "log-source-results");
     list.setAttribute("aria-label", "弹幕来源结果");

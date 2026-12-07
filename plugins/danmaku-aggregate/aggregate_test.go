@@ -308,7 +308,7 @@ func TestFallbackReservesTimeForLaterSources(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 1500*time.Millisecond)
 	defer cancel()
 
-	got, complete, err := agg.fetch(ctx, sources, "fallback", "节目 S01E02", -1, 0)
+	got, complete, err := agg.fetch(ctx, sources, "fallback", "节目 S01E02", -1, 0, nil)
 	if err != nil || complete || len(got) != 1 || got[0].Text != "Healthy source" || unusedRequests.Load() != 0 {
 		t.Fatalf("fallback = %+v, complete = %v, error = %v, unused source calls = %d", got, complete, err, unusedRequests.Load())
 	}
@@ -417,7 +417,7 @@ func TestMergeStartsOtherSourcesWhileFourSourcesWaitForPermits(t *testing.T) {
 
 	merged := make(chan error, 1)
 	go func() {
-		got, complete, err := agg.fetch(ctx, sources, "merge", "节目 S01E02", -1, 0)
+		got, complete, err := agg.fetch(ctx, sources, "merge", "节目 S01E02", -1, 0, nil)
 		if err != nil || !complete || len(got) != 1 || got[0].Text != "Independent source" {
 			merged <- fmt.Errorf("merge = %+v, complete = %v, error = %v", got, complete, err)
 			return

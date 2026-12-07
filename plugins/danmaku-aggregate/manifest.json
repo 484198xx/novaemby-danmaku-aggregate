@@ -1,7 +1,7 @@
 {
   "id": "danmaku-aggregate",
   "name": "弹幕聚合",
-  "version": "0.1.23",
+  "version": "0.1.24",
   "protocol": 1,
   "minServerVersion": "0.17.48",
   "description": "在「弹幕播放诊断」管理弹幕来源，为兼容播放器提供弹幕。由 0.1.4 或更早版本升级时，请先安装并启动 0.1.5 过渡版以保留来源。",

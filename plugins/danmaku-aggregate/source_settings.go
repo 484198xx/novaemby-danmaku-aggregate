@@ -22,6 +22,7 @@ const (
 	maxSourceSettingsText         = 12000
 	legacySourceSettingsFile      = "sources.json"
 	sourceConcurrencySettingsFile = "sources-v2.json"
+	sourceProgressiveSettingsFile = "sources-progressive.json"
 )
 
 var errSourceSettingsConflict = errors.New("弹幕源设置已更新，请重新载入后再修改")
@@ -44,8 +45,8 @@ func (v sourceSettingsValues) sourceList() ([]source, error) {
 	if !utf8.ValidString(v.Sources) || utf8.RuneCountInString(v.Sources) > maxSourceSettingsText {
 		return nil, errors.New("弹幕源设置的文本最多 12000 字")
 	}
-	if v.Mode != "merge" && v.Mode != "fallback" {
-		return nil, errors.New("请选择合并去重或按优先级回退")
+	if v.Mode != "merge" && v.Mode != "fallback" && v.Mode != "progressive" {
+		return nil, errors.New("请选择快速聚合、合并去重或按优先级回退")
 	}
 	sources, err := parseSources(v.Sources)
 	if err != nil || len(v.Concurrency) == 0 {
@@ -96,8 +97,12 @@ func openSourceSettingsStore(dataDir string) (*sourceSettingsStore, error) {
 	if dataDir == "" {
 		return store, nil
 	}
-	store.path = filepath.Join(dataDir, sourceConcurrencySettingsFile)
+	store.path = filepath.Join(dataDir, sourceProgressiveSettingsFile)
 	file, err := os.Open(store.path)
+	if errors.Is(err, os.ErrNotExist) {
+		store.path = filepath.Join(dataDir, sourceConcurrencySettingsFile)
+		file, err = os.Open(store.path)
+	}
 	if errors.Is(err, os.ErrNotExist) {
 		store.path = filepath.Join(dataDir, legacySourceSettingsFile)
 		file, err = os.Open(store.path)
@@ -150,9 +155,13 @@ func (s *sourceSettingsStore) save(values sourceSettingsValues, previous *source
 		return nil
 	}
 	path := s.path
-	if path != "" && len(values.Concurrency) > 0 {
-		// Keep the earlier file readable when rolling back to an older plugin.
-		path = filepath.Join(filepath.Dir(path), sourceConcurrencySettingsFile)
+	if path != "" {
+		// Official builds can still read their previous settings after a rollback.
+		if values.Mode == "progressive" {
+			path = filepath.Join(filepath.Dir(path), sourceProgressiveSettingsFile)
+		} else if filepath.Base(path) == legacySourceSettingsFile && len(values.Concurrency) > 0 {
+			path = filepath.Join(filepath.Dir(path), sourceConcurrencySettingsFile)
+		}
 	}
 	if err := s.write(path, values); err != nil {
 		return err

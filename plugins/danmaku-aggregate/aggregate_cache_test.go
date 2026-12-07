@@ -18,7 +18,7 @@ func TestAggregateCacheShortensExistingRetention(t *testing.T) {
 	oldKey, recentKey := strings.Repeat("a", 64), strings.Repeat("b", 64)
 	comments := []comment{{Text: "example"}}
 	for _, key := range []string{oldKey, recentKey} {
-		if got := a.writeCache(key, comments); got != "stored" {
+		if got := a.writeCache(key, comments, true); got != "stored" {
 			t.Fatalf("writeCache = %q", got)
 		}
 	}
@@ -56,7 +56,7 @@ func TestAggregateCacheEmptyTTLAndExpirySweep(t *testing.T) {
 	} {
 		a.setCachePolicy(true, tt.configured)
 		started := time.Now()
-		if got := a.writeCache(key, []comment{}); got != "stored" {
+		if got := a.writeCache(key, []comment{}, true); got != "stored" {
 			t.Fatalf("writeCache = %q", got)
 		}
 		path := filepath.Join(a.cacheDir, key+".json")
@@ -94,7 +94,7 @@ func TestAggregateCacheRetainsLongerPolicyAfterRestart(t *testing.T) {
 	ttl := 24 * time.Hour
 	a := newAggregatorWithCachePolicy(dir, sourceClient{}, true, ttl)
 	key := strings.Repeat("d", 64)
-	if got := a.writeCache(key, []comment{{Text: "example"}}); got != "stored" {
+	if got := a.writeCache(key, []comment{{Text: "example"}}, true); got != "stored" {
 		t.Fatalf("writeCache = %q", got)
 	}
 	older := time.Now().Add(-13 * time.Hour)
@@ -126,7 +126,7 @@ func TestAggregateCacheDisabledUsesUpstreamAndPreservesExistingFile(t *testing.T
 	a := newAggregator(t.TempDir(), sourceClient{client: server.Client()})
 	sources := []source{{URL: server.URL}}
 	key := aggregateCacheKey(sources, "merge", "episode", -1, 0)
-	if got := a.writeCache(key, []comment{{Text: "stored"}}); got != "stored" {
+	if got := a.writeCache(key, []comment{{Text: "stored"}}, true); got != "stored" {
 		t.Fatalf("writeCache = %q", got)
 	}
 	a.setCachePolicy(false, aggregateCacheTTL)

@@ -88,7 +88,20 @@ func TestSourceSettingsHTTPUpdateRejectsStaleAndPreservesClear(t *testing.T) {
 	if got := store.snapshot(); got.Sources != "https://fixture.invalid/token" || got.Mode != "fallback" {
 		t.Fatalf("rejected writes changed config: %+v", got)
 	}
-	put(`{"sources":"","mode":"merge","previous":{"sources":"https://fixture.invalid/token","mode":"fallback"}}`, http.StatusOK)
+	put(`{"sources":"https://fixture.invalid/token","mode":"progressive","previous":{"sources":"https://fixture.invalid/token","mode":"fallback"}}`, http.StatusOK)
+	legacy, err := os.ReadFile(filepath.Join(dir, legacySourceSettingsFile))
+	if err != nil || !strings.Contains(string(legacy), `"mode":"fallback"`) {
+		t.Fatalf("previous settings needed for rollback were changed: %s, %v", legacy, err)
+	}
+	reloaded, err := openSourceSettingsStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	get = (&plugin{sourceSettings: reloaded}).getSourceSettings(host, &sdk.Request{})
+	if get.Status != http.StatusOK || string(get.Body) != `{"values":{"sources":"https://fixture.invalid/token","mode":"progressive"},"native":false}` {
+		t.Fatalf("reloaded GET status = %d, body = %s", get.Status, get.Body)
+	}
+	put(`{"sources":"","mode":"merge","previous":{"sources":"https://fixture.invalid/token","mode":"progressive"}}`, http.StatusOK)
 	final, err := openSourceSettingsStore(dir)
 	if err != nil || !final.snapshot().equal(sourceSettingsValues{Mode: "merge"}) {
 		t.Fatalf("intentional clear did not survive restart, error = %v", err)

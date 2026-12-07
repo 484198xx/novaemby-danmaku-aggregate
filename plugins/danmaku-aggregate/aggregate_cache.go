@@ -12,12 +12,13 @@ import (
 )
 
 const (
-	aggregateCacheTTL      = 12 * time.Hour
-	aggregateEmptyCacheTTL = 15 * time.Minute
-	aggregateCacheSweep    = time.Minute
-	aggregateCacheEntries  = 256
-	aggregateCacheBytes    = 64 << 20
-	aggregateCacheFileSize = 4 << 20
+	aggregateCacheTTL        = 12 * time.Hour
+	aggregateEmptyCacheTTL   = 15 * time.Minute
+	aggregatePartialCacheTTL = 15 * time.Minute
+	aggregateCacheSweep      = time.Minute
+	aggregateCacheEntries    = 256
+	aggregateCacheBytes      = 64 << 20
+	aggregateCacheFileSize   = 4 << 20
 )
 
 type cacheLookup uint8
@@ -96,7 +97,7 @@ func (a *aggregator) readCache(key string) ([]comment, cacheLookup) {
 	return entry.Comments, cacheHit
 }
 
-func (a *aggregator) writeCache(key string, comments []comment) string {
+func (a *aggregator) writeCache(key string, comments []comment, complete bool) string {
 	a.cacheMu.Lock()
 	defer a.cacheMu.Unlock()
 	if !a.cacheEnabled || a.cacheDir == "" {
@@ -105,6 +106,8 @@ func (a *aggregator) writeCache(key string, comments []comment) string {
 	ttl := a.cacheTTL
 	if len(comments) == 0 {
 		ttl = min(ttl, aggregateEmptyCacheTTL)
+	} else if !complete {
+		ttl = min(ttl, aggregatePartialCacheTTL)
 	}
 	data, err := json.Marshal(aggregateCacheEntry{
 		ExpiresAt: time.Now().Add(ttl),

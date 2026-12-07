@@ -90,7 +90,7 @@ func TestFallbackGivesFirstMatchedSourceTimeToRead(t *testing.T) {
 				{URL: "https://source.example/unused"},
 			}
 
-			comments, complete, err := newAggregator("", client).fetch(ctx, sources, "fallback", "节目 S01E02", -1, 0)
+			comments, complete, err := newAggregator("", client).fetch(ctx, sources, "fallback", "节目 S01E02", -1, 0, nil)
 			if err != nil || complete == test.firstReadFails || len(comments) != 1 || comments[0].Text != test.wantContent {
 				t.Fatalf("fallback = %+v, complete = %v, error = %v", comments, complete, err)
 			}
@@ -145,7 +145,7 @@ func TestFallbackAdjustsBudgetsUsingObservedSourcePerformance(t *testing.T) {
 
 			ctx, cancel := context.WithTimeout(t.Context(), aggregateTimeout)
 			defer cancel()
-			comments, complete, err := agg.fetch(ctx, sources, "fallback", "节目 S01E02", -1, 0)
+			comments, complete, err := agg.fetch(ctx, sources, "fallback", "节目 S01E02", -1, 0, nil)
 			if err != nil || !complete || len(comments) != 1 {
 				t.Fatalf("fallback = %+v, complete = %v, error = %v", comments, complete, err)
 			}

@@ -7,6 +7,11 @@
   const maxConcurrency = 8;
   const configEndpoint = "./source-settings";
   const nativeConfigEndpoint = "/api/v1/admin/plugins/danmaku-aggregate/config";
+  const modeNotes = {
+    merge: "汇总所有成功匹配的来源，并去掉重复弹幕。",
+    fallback: "按列表顺序寻找第一个有弹幕的来源。",
+    progressive: "并发查询各来源。收到首批弹幕后最多再等 1 秒，合并去重后返回。晚到的弹幕合并进缓存，供下次请求使用。",
+  };
   root.classList.add("source-manager");
   root.innerHTML = `
     <div class="source-heading">
@@ -38,6 +43,7 @@
             <select aria-describedby="source-mode-note">
               <option value="merge">合并去重</option>
               <option value="fallback">按优先级回退</option>
+              <option value="progressive">快速聚合</option>
             </select>
           </label>
           <p id="source-mode-note"></p>
@@ -109,9 +115,7 @@
     reload.disabled = pending;
     find(".source-count").textContent = saved ? `${draft.length} / ${maxSources} 个来源` : "";
     find(".source-preferences").hidden = draft.length < 2;
-    find("#source-mode-note").textContent = mode.value === "fallback"
-      ? "按列表顺序寻找第一个有弹幕的来源。"
-      : "汇总所有成功匹配的来源，并去掉重复弹幕。";
+    find("#source-mode-note").textContent = modeNotes[mode.value];
     updateFooter();
     return changed;
   }
@@ -205,7 +209,7 @@
     }
     return {
       sources: typeof data.values.sources === "string" ? data.values.sources : "",
-      mode: data.values.mode === "fallback" ? "fallback" : "merge",
+      mode: Object.hasOwn(modeNotes, data.values.mode) ? data.values.mode : "merge",
       concurrency: Array.isArray(data.values.concurrency) ? data.values.concurrency : undefined,
       native: native || data.native === true,
     };

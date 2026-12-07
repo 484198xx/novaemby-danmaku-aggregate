@@ -17,6 +17,7 @@ const (
 	aggregateTimeout      = 22 * time.Second
 	aggregateCommentLimit = 20000
 	fallbackUnknownPhase  = 1500 * time.Millisecond
+	progressiveWindow     = time.Second
 )
 
 var errSourcesUnavailable = errors.New("all danmaku sources failed")
@@ -34,11 +35,13 @@ type aggregator struct {
 }
 
 type aggregateFlight struct {
-	requestID   string
-	diagnostics *diagnosticLog
-	done        chan struct{}
-	comments    []comment
-	err         error
+	requestID    string
+	diagnostics  *diagnosticLog
+	previewReady chan struct{}
+	preview      []comment
+	done         chan struct{}
+	comments     []comment
+	err          error
 }
 
 func newAggregator(dataDir string, client sourceClient) *aggregator {
@@ -94,6 +97,9 @@ func (a *aggregator) resolveSeed(ctx context.Context, sources []source, mode, fi
 	shared := flight != nil
 	if flight == nil {
 		flight = &aggregateFlight{requestID: request.id, diagnostics: request.log, done: make(chan struct{})}
+		if mode == "progressive" {
+			flight.previewReady = make(chan struct{})
+		}
 		a.inflight[key] = flight
 		// Multiple viewers can wait for the same upstream requests independently.
 		go a.runFlight(context.WithoutCancel(ctx), flight, key, sources, mode, fileName, seedSource, seedID)
@@ -111,6 +117,15 @@ func (a *aggregator) resolveSeed(ctx context.Context, sources []source, mode, fi
 	select {
 	case <-flight.done:
 		return flight.comments, flight.err
+	case <-flight.previewReady:
+		// Prefer the final result if background aggregation has already finished.
+		select {
+		case <-flight.done:
+			return flight.comments, flight.err
+		default:
+			trace(ctx, "aggregate.preview", "已返回首批弹幕，继续后台聚合", "commentCount", len(flight.preview))
+			return flight.preview, nil
+		}
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}
@@ -134,11 +149,18 @@ func (a *aggregator) runFlight(ctx context.Context, flight *aggregateFlight, key
 	}
 	ctx, cancel := context.WithTimeout(ctx, aggregateTimeout)
 	defer cancel()
-	comments, complete, err := a.fetch(ctx, sources, mode, fileName, seedSource, seedID)
+	var publishPreview func([]comment)
+	if flight.previewReady != nil {
+		publishPreview = func(comments []comment) {
+			flight.preview = comments
+			close(flight.previewReady)
+		}
+	}
+	comments, complete, err := a.fetch(ctx, sources, mode, fileName, seedSource, seedID, publishPreview)
 	flight.comments, flight.err = comments, err
-	if err == nil && complete {
+	if err == nil && (complete || mode == "progressive" && len(comments) > 0) {
 		writeStarted := time.Now()
-		outcome := a.writeCache(key, comments)
+		outcome := a.writeCache(key, comments, complete)
 		if outcome != "disabled" {
 			trace(ctx, "aggregate.cache.write", "弹幕缓存写入结果", "outcome", outcome,
 				"commentCount", len(comments), "elapsedMs", time.Since(writeStarted).Milliseconds())
@@ -156,7 +178,7 @@ type aggregateSourceResult struct {
 	err      error
 }
 
-func (a *aggregator) fetch(ctx context.Context, sources []source, mode, fileName string, seedSource int, seedID int64) ([]comment, bool, error) {
+func (a *aggregator) fetch(ctx context.Context, sources []source, mode, fileName string, seedSource int, seedID int64, publishPreview func([]comment)) ([]comment, bool, error) {
 	started := time.Now()
 	order := make([]int, 0, len(sources))
 	if seedSource >= 0 {
@@ -300,15 +322,26 @@ func (a *aggregator) fetch(ctx context.Context, sources []source, mode, fileName
 		}()
 	}
 	groups := make([][]comment, len(order))
+	var previewTimer *time.Timer
+	var previewDeadline <-chan time.Time
 collect:
-	for range order {
+	for completed < len(order) {
 		select {
 		case result := <-results:
 			completed++
 			if result.err == nil {
 				successes++
 				groups[result.index] = result.comments
+				if publishPreview != nil && previewTimer == nil && len(result.comments) > 0 {
+					previewTimer = time.NewTimer(progressiveWindow)
+					defer previewTimer.Stop()
+					previewDeadline = previewTimer.C
+				}
 			}
+		case <-previewDeadline:
+			comments, _, _ := combineComments(groups)
+			publishPreview(comments)
+			previewDeadline = nil
 		case <-ctx.Done():
 			break collect
 		}
