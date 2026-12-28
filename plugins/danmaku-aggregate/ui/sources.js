@@ -8,49 +8,53 @@
   const configEndpoint = "./source-settings";
   const nativeConfigEndpoint = "/api/v1/admin/plugins/danmaku-aggregate/config";
   const modeNotes = {
-    merge: "汇总所有成功匹配的来源，并去掉重复弹幕。",
-    fallback: "按列表顺序寻找第一个有弹幕的来源。",
-    progressive: "并发查询各来源。收到首批弹幕后最多再等 1 秒，合并去重后返回。晚到的弹幕合并进缓存，供下次请求使用。",
+    merge: "合并各来源的弹幕，自动去重。",
+    fallback: "从上到下查询，采用首个有弹幕的来源。",
+    progressive: "收到首批弹幕后最多再等 1 秒，合并去重后返回。启用缓存时，晚到的弹幕会补入缓存。",
   };
   root.classList.add("source-manager");
   root.innerHTML = `
     <div class="source-heading">
-      <div class="source-title">
-        <h2 id="source-manager-title">弹幕来源</h2>
-        <p id="source-address-note">支持弹弹play 兼容地址，例如 <code>https://你的服务域名/访问码</code>。</p>
-      </div>
-      <div class="source-tools">
-        <span class="source-count"></span>
-        <button class="source-add" type="button" aria-describedby="source-address-note">＋ 添加来源</button>
-      </div>
+      <h2 id="source-manager-title"><svg class="icon" aria-hidden="true"><use href="#i-layers"/></svg>弹幕来源</h2>
+      <span class="source-count"></span>
+      <button class="source-add" type="button" disabled aria-describedby="source-address-note"><svg class="icon" aria-hidden="true"><use href="#i-plus"/></svg>添加来源</button>
     </div>
     <form class="source-form" novalidate>
       <fieldset class="source-fields" disabled>
         <legend class="visually-hidden">弹幕源与聚合策略</legend>
+        <p id="source-address-note" hidden>填写弹弹play 兼容地址，点开可查看完整路径。</p>
         <div class="source-table" hidden>
           <div class="source-columns" aria-hidden="true">
             <span>顺序</span>
-            <span>名称 <small>选填</small></span>
+            <span>名称<small>（选填）</small></span>
             <span>API 基础地址</span>
             <span class="source-limit-column" title="此来源可同时处理的请求数（1–8）">并发上限</span>
             <span>操作</span>
           </div>
-          <ol class="source-list" role="list" aria-label="弹幕源顺序"></ol>
+          <ol class="source-list" id="source-list" role="list" aria-label="弹幕源顺序"></ol>
+          <button class="source-expand" type="button" aria-expanded="false" aria-controls="source-list" hidden></button>
         </div>
-        <p class="source-empty" hidden>尚未配置弹幕来源。</p>
+        <div class="source-empty" hidden>
+          <svg class="icon" aria-hidden="true"><use href="#i-layers"/></svg>
+          <strong>还没有弹幕来源</strong>
+          <p>可使用自建或公益服务提供的弹弹play 兼容地址。</p>
+        </div>
         <div class="source-preferences">
-          <label class="source-mode">聚合策略
-            <select aria-describedby="source-mode-note">
-              <option value="merge">合并去重</option>
-              <option value="fallback">按优先级回退</option>
-              <option value="progressive">快速聚合</option>
-            </select>
-          </label>
-          <p id="source-mode-note"></p>
+          <span id="source-mode-label">聚合策略</span>
+          <div class="source-mode" role="radiogroup" aria-labelledby="source-mode-label" aria-describedby="source-mode-note">
+            <label><input type="radio" name="mode" value="merge" checked><span>合并去重</span></label>
+            <label><input type="radio" name="mode" value="progressive"><span>快速聚合</span></label>
+            <label><input type="radio" name="mode" value="fallback"><span>按优先级回退</span></label>
+          </div>
+          <p id="source-mode-note" aria-live="polite"></p>
         </div>
       </fieldset>
       <div class="source-footer" hidden>
-        <p class="source-feedback" role="status" aria-live="polite"></p>
+        <div class="source-feedback" role="status" aria-atomic="true">
+          <svg class="icon feedback-warning" aria-hidden="true"><use href="#i-warning"/></svg>
+          <svg class="icon feedback-success" aria-hidden="true"><use href="#i-check"/></svg>
+          <div><p class="feedback-title"></p><p class="feedback-detail"></p><p class="feedback-id"></p></div>
+        </div>
         <div class="source-actions">
           <button class="source-reload" type="button" hidden>重试读取</button>
           <button class="source-discard" type="button" hidden disabled>放弃修改</button>
@@ -63,21 +67,25 @@
         <span class="source-position" aria-hidden="true"></span>
         <label class="source-name">
           <span class="source-field-label">名称 <small>选填</small></span>
-          <input type="text" placeholder="例如 自建弹幕" autocomplete="off">
+          <input type="text" placeholder="名称（选填）" autocomplete="off">
         </label>
         <label class="source-url">
           <span class="source-field-label">API 基础地址</span>
-          <input type="url" aria-describedby="source-address-note" autocomplete="off" spellcheck="false" required>
+          <span class="source-address">
+            <input type="url" placeholder="https://域名/访问码" aria-describedby="source-address-note" autocomplete="off" spellcheck="false" required>
+            <span class="source-preview" aria-hidden="true"></span>
+          </span>
         </label>
         <label class="source-concurrency" title="此来源可同时处理的请求数（1–8）">
           <span class="source-field-label">并发上限</span>
           <input type="number" min="1" max="${maxConcurrency}" step="1" inputmode="numeric" required>
         </label>
         <div class="source-row-actions">
-          <button class="source-move" type="button" data-action="up" title="上移">↑</button>
-          <button class="source-move" type="button" data-action="down" title="下移">↓</button>
-          <button class="source-remove" type="button" data-action="remove">移除</button>
+          <button class="source-move" type="button" data-action="up" title="上移"><svg class="icon" aria-hidden="true"><use href="#i-up"/></svg></button>
+          <button class="source-move" type="button" data-action="down" title="下移"><svg class="icon down" aria-hidden="true"><use href="#i-up"/></svg></button>
+          <button class="source-remove" type="button" data-action="remove" title="移除"><svg class="icon" aria-hidden="true"><use href="#i-remove"/></svg></button>
         </div>
+        <p class="source-field-error" role="alert" hidden></p>
       </li>
     </template>`;
 
@@ -86,22 +94,48 @@
   const fields = find(".source-fields");
   const table = find(".source-table");
   const list = find(".source-list");
-  const mode = find(".source-mode select");
+  const compact = window.matchMedia("(max-width: 690px)");
+  const expand = find(".source-expand");
+  const mode = form.elements.namedItem("mode");
   const add = find(".source-add");
   const save = find(".source-save");
   const discard = find(".source-discard");
   const reload = find(".source-reload");
   const footer = find(".source-footer");
   const feedback = find(".source-feedback");
+  const addressNote = find("#source-address-note");
   const template = find(".source-row-template");
 
   let saved;
   let draft = [];
   let pending = false;
   let conflict = false;
+  let expanded = false;
+
+  function updateVisibility() {
+    const limit = compact.matches ? 2 : 3;
+    expand.hidden = draft.length <= limit;
+    expand.setAttribute("aria-expanded", String(expanded));
+    if (!expand.hidden) expand.textContent = expanded ? "收起来源" : `展开其余 ${draft.length - limit} 个来源`;
+    Array.from(list.children).forEach((row, index) => {
+      row.hidden = !expanded && index >= limit;
+    });
+  }
+
+  expand.addEventListener("click", (event) => {
+    const firstHidden = list.querySelector("[hidden].source-row");
+    expanded = !expanded;
+    updateVisibility();
+    if (firstHidden && !event.detail) firstHidden.querySelector("input").focus();
+    (firstHidden || expand).scrollIntoView({block: "nearest"});
+  });
+  compact.addEventListener("change", () => {
+    if (list.contains(document.activeElement)) expanded = true;
+    updateVisibility();
+  });
 
   function updateFooter() {
-    footer.hidden = save.hidden && discard.hidden && reload.hidden && !feedback.textContent;
+    footer.hidden = save.hidden && discard.hidden && reload.hidden && feedback.hidden;
   }
 
   function updateControls() {
@@ -113,22 +147,72 @@
     discard.disabled = !ready || !changed;
     save.hidden = discard.hidden = !changed || conflict;
     reload.disabled = pending;
-    find(".source-count").textContent = saved ? `${draft.length} / ${maxSources} 个来源` : "";
+    root.toggleAttribute("data-modified", changed);
+    find(".source-count").textContent = saved ? `${draft.length} / ${maxSources}` : "";
+    addressNote.hidden = !saved || draft.length <= saved.sources.length;
+    add.title = draft.length >= maxSources ? `最多添加 ${maxSources} 个来源` : "";
     find(".source-preferences").hidden = draft.length < 2;
-    find("#source-mode-note").textContent = modeNotes[mode.value];
+    const note = find("#source-mode-note");
+    if (note.textContent !== modeNotes[mode.value]) note.textContent = modeNotes[mode.value];
     updateFooter();
     return changed;
   }
 
-  function showFeedback(message, state = "") {
-    feedback.textContent = message;
+  function showFeedback(message, state = "", detail = "", requestId = "") {
+    feedback.hidden = !message;
     feedback.dataset.state = state;
+    find(".feedback-title").textContent = message;
+    find(".feedback-detail").textContent = detail;
+    find(".feedback-id").textContent = requestId ? `请求编号 ${requestId}` : "";
     updateFooter();
+  }
+
+  function showError(error) {
+    showFeedback(error.message, "warning", error.detail, error.requestId);
+  }
+
+  function clearValidation() {
+    const invalid = list.querySelector('[aria-invalid="true"]');
+    if (!invalid) return;
+    invalid.removeAttribute("aria-invalid");
+    invalid.removeAttribute("aria-errormessage");
+    invalid.closest(".source-row").querySelector(".source-field-error").hidden = true;
+  }
+
+  function invalidField(input, text) {
+    const row = input.closest(".source-row");
+    if (row.hidden) {
+      expanded = true;
+      updateVisibility();
+    }
+    const note = row.querySelector(".source-field-error");
+    note.id = `source-field-error-${row.dataset.index}`;
+    note.textContent = text;
+    note.hidden = false;
+    input.setAttribute("aria-invalid", "true");
+    input.setAttribute("aria-errormessage", note.id);
+    input.focus({preventScroll: true});
+    row.scrollIntoView({block: "nearest"});
   }
 
   function edited() {
     const changed = updateControls();
     if (!conflict) showFeedback(changed ? "有未保存的修改" : "");
+  }
+
+  // Only render the origin in the unfocused preview. Keep the full address in the editable field.
+  function previewAddress(input) {
+    const preview = input.nextElementSibling;
+    let text = "";
+    try {
+      const url = new URL(input.value);
+      if (/^https?:$/.test(url.protocol) && (url.pathname !== "/" || url.search || url.username || url.password || url.hash)) {
+        text = url.origin + "/••••";
+      }
+    } catch {}
+    preview.textContent = text;
+    input.parentElement.toggleAttribute("data-masked", Boolean(text));
+    input.title = text ? "点击查看和编辑完整地址" : "";
   }
 
   function renderRows() {
@@ -137,15 +221,19 @@
       const row = template.content.firstElementChild.cloneNode(true);
       const number = index + 1;
       row.dataset.index = String(index);
-      row.querySelector(".source-position").textContent = String(number);
+      row.querySelector(".source-position").textContent = String(number).padStart(2, "0");
       row.querySelector(".source-concurrency").hidden = saved.config.native;
       for (const [field, label] of [["name", "名称"], ["url", "API 基础地址"], ["concurrency", "并发上限"]]) {
         const input = row.querySelector(`.source-${field} input`);
         input.value = entry[field];
         input.setAttribute("aria-label", `来源 ${number} ${label}`);
+        if (field === "url") {
+          previewAddress(input);
+          input.addEventListener("blur", () => previewAddress(input));
+        }
         input.addEventListener("input", () => {
           entry[field] = input.value;
-          input.setCustomValidity("");
+          clearValidation();
           edited();
         });
       }
@@ -163,6 +251,7 @@
       rows.append(row);
     });
     list.replaceChildren(rows);
+    updateVisibility();
     table.hidden = draft.length === 0;
     find(".source-empty").hidden = !saved || draft.length > 0;
     updateControls();
@@ -202,7 +291,19 @@
       const sourceError = typeof message === "string" && message.match(/第 \d+ 行(?:需要填写有效的 HTTP 或 HTTPS 弹幕接口地址|的弹幕接口地址包含无法解析的查询参数)|最多配置 \d+ 个不同的弹幕源/);
       const concurrencyError = typeof message === "string" &&
         message.match(/每个不同的弹幕源须对应一个并发上限|来源 \d+ 的并发上限须为 1 到 \d+ 的整数/);
-      throw new Error(sourceError?.[0] || concurrencyError?.[0] || `无法读取或保存弹幕源配置（HTTP ${response.status}）。`);
+      if (sourceError || concurrencyError) throw new Error((sourceError || concurrencyError)[0]);
+      const writing = options?.method === "PUT";
+      const error = new Error(`${writing ? "保存" : "读取"}弹幕来源失败（HTTP ${response.status}）`);
+      if (writing && response.status === 500 && message === "无法保存弹幕源设置") {
+        error.detail = "插件未能写入配置。请检查数据目录的写入权限和剩余空间，再重试。";
+      } else if (writing) {
+        error.detail = "已保留填写的内容，请稍后重试。";
+      } else {
+        error.detail = saved ? "未能核对服务器配置，修改已保留。请稍后再保存。" : "请重试读取，或检查插件是否正常运行。";
+      }
+      const id = response.headers.get("X-Request-Id");
+      if (/^[a-f0-9-]{8,64}$/i.test(id || "")) error.requestId = id;
+      throw error;
     }
     if (!data?.values) {
       throw new Error("服务器返回的弹幕源配置格式无效。");
@@ -224,7 +325,7 @@
       useSettings(config);
       showFeedback(config.native ? "旧配置已备份，可以升级到 0.1.6。" : "", config.native ? "success" : "");
     } catch (error) {
-      showFeedback(error.message, "warning");
+      showError(error);
       reload.textContent = conflict ? "放弃修改并重新载入" : "重试读取";
       reload.hidden = false;
     } finally {
@@ -234,9 +335,10 @@
   }
 
   reload.addEventListener("click", loadSettings);
-  mode.addEventListener("change", edited);
+  find(".source-mode").addEventListener("change", edited);
   add.addEventListener("click", () => {
     if (add.disabled) return;
+    expanded = true;
     draft.push({name: "", url: "", concurrency: String(defaultConcurrency)});
     renderRows();
     edited();
@@ -254,6 +356,7 @@
       (near?.querySelector('[data-action="remove"]') || add).focus();
     } else {
       const other = index + (action === "up" ? -1 : 1);
+      if (list.children[other].hidden) expanded = true;
       [draft[index], draft[other]] = [draft[other], draft[index]];
       renderRows();
       const row = list.children[other];
@@ -264,11 +367,12 @@
   discard.addEventListener("click", () => {
     useSettings(saved.config);
     showFeedback("已放弃未保存的修改。");
-    (add.disabled ? mode : add).focus();
+    (add.disabled ? find(".source-mode input:checked") : add).focus({preventScroll: true});
   });
   form.addEventListener("submit", async (event) => {
     event.preventDefault();
     if (save.disabled) return;
+    clearValidation();
     const lines = [];
     const concurrency = [];
     const addresses = new Map();
@@ -276,12 +380,7 @@
       const row = list.children[index];
       const nameInput = row.querySelector(".source-name input");
       const name = entry.name.trim();
-      nameInput.setCustomValidity(name.includes("|") ? "名称中不能包含竖线（|）。" : "");
-      if (!nameInput.reportValidity()) {
-        nameInput.focus();
-        showFeedback(`请检查来源 ${index + 1} 的名称。`, "warning");
-        return;
-      }
+      if (name.includes("|")) return invalidField(nameInput, "名称中不能包含竖线（|）。");
       const input = row.querySelector(".source-url input");
       const url = entry.url.trim().replaceAll("|", "%7C");
       let normalized = "";
@@ -295,21 +394,12 @@
       const duplicate = addresses.get(normalized);
       const issue = !normalized ? "请输入有效的 HTTP 或 HTTPS API 基础地址。"
         : duplicate ? `与来源 ${duplicate} 的 API 基础地址重复。` : "";
-      input.setCustomValidity(issue);
-      if (!input.reportValidity()) {
-        input.focus();
-        showFeedback(duplicate ? `来源 ${index + 1} ${issue}` : `请检查来源 ${index + 1} 的 API 基础地址。`, "warning");
-        return;
-      }
+      if (issue || !input.validity.valid) return invalidField(input, issue || "请检查 API 基础地址。");
       addresses.set(normalized, index + 1);
       lines.push(name ? `${name} | ${url}` : url);
       if (!saved.config.native) {
         const limitInput = row.querySelector(".source-concurrency input");
-        if (!limitInput.reportValidity()) {
-          limitInput.focus();
-          showFeedback(`来源 ${index + 1} 的并发上限须为 1–${maxConcurrency} 的整数。`, "warning");
-          return;
-        }
+        if (!limitInput.validity.valid) return invalidField(limitInput, `并发上限须为 1–${maxConcurrency} 的整数。`);
         concurrency.push(limitInput.valueAsNumber);
       }
     }
@@ -318,7 +408,7 @@
     pending = true;
     updateControls();
     save.textContent = "正在保存…";
-    showFeedback("正在保存弹幕来源…");
+    showFeedback("");
     try {
       const latest = await requestSettings();
       if (latest.sources !== saved.config.sources || latest.mode !== saved.config.mode || latest.native !== saved.config.native ||
@@ -338,20 +428,22 @@
         body: JSON.stringify(patch),
       }, native);
       useSettings(data);
-      showFeedback("已保存，播放器后续请求将使用新配置。", "success");
+      showFeedback("已保存，下次请求将使用新配置。", "success");
+      footer.scrollIntoView({block: "nearest"});
       document.dispatchEvent(new Event("source-settings-saved"));
     } catch (error) {
-      showFeedback(error.message, "warning");
+      showError(error);
       if (conflict) {
         reload.textContent = "放弃修改并重新载入";
         reload.hidden = false;
       }
+      footer.scrollIntoView({block: "nearest"});
     } finally {
       pending = false;
       save.textContent = "保存配置";
       updateControls();
       if (save.hidden && (document.activeElement === form || document.activeElement === document.body)) {
-        (conflict ? reload : add.disabled ? mode : add).focus();
+        (conflict ? reload : add.disabled ? find(".source-mode input:checked") : add).focus({preventScroll: true});
       }
     }
   });

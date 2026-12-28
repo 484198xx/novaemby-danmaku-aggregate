@@ -18,11 +18,11 @@
   root.classList.add("interface-gaps");
   root.innerHTML = `
     <div class="gaps-header">
-      <h2 id="interface-gaps-title">播放器诊断</h2>
-      <button class="gaps-refresh" type="button">刷新诊断</button>
+      <h2 id="interface-gaps-title"><svg class="icon" aria-hidden="true"><use href="#i-player"/></svg>播放器诊断</h2>
+      <button class="gaps-refresh" type="button" aria-label="刷新诊断"><svg class="icon" aria-hidden="true"><use href="#i-refresh"/></svg>刷新</button>
     </div>
     <div class="gaps-playback-block">
-      <p class="gaps-playback-empty">等待读取播放诊断…</p>
+      <p class="gaps-playback-empty">正在读取播放记录…</p>
       <ul class="gaps-playback" aria-label="各播放器最近活动"></ul>
     </div>
     <details class="gaps-audit">
@@ -61,6 +61,7 @@
   let loaded = false;
   let loadError = "";
   let pending = false;
+  let stale = false;
 
   function playerName(raw) {
     if (typeof raw !== "string") return "";
@@ -172,6 +173,11 @@
     }).sort((a, b) => b.at - a.at);
   }
 
+  function hasRelatedAudit({client, play}) {
+    return loaded && !loadError && audit.some((row) => row.related && row.players.has(client) &&
+      (!row.itemId || row.itemId === play?.itemId));
+  }
+
   function recentText(recentRow) {
     const {request, status: requestStatus} = recentRow;
     if (request) {
@@ -179,49 +185,52 @@
       const note = recentRow.play && !request.itemId ? " · 同客户端" : "";
       return `已收到弹幕请求 ${clock.format(request.at)}${http}${note}`;
     }
-    const {client, play} = recentRow;
-    const hasAudit = loaded && !loadError && audit.some((row) => row.related && row.players.has(client) &&
-      (!row.itemId || row.itemId === play?.itemId));
-    return hasAudit ? "暂未捕获弹幕请求，宿主曾记录该客户端的弹幕接口" : "暂未捕获弹幕请求";
+    return hasRelatedAudit(recentRow) ? "暂未捕获弹幕请求，宿主曾记录该客户端的弹幕接口" : "暂未捕获弹幕请求";
   }
 
   function renderPlayback() {
     const container = find(".gaps-playback");
     const empty = find(".gaps-playback-empty");
-    empty.hidden = recent.length > 0;
+    empty.hidden = recent.length > 0 && !stale;
     const children = recent.map((row) => {
       const item = document.createElement("li");
       const client = document.createElement("strong");
       client.textContent = row.client;
       const state = document.createElement("div");
       state.className = "gaps-player-state";
+      item.append(client, state);
       if (row.request) {
-        const received = document.createElement("span");
-        received.textContent = "已收到弹幕请求";
-        state.append(received);
-        const requestedAt = document.createElement("time");
-        requestedAt.className = "gaps-request-time";
-        requestedAt.dateTime = new Date(row.request.at).toISOString();
-        requestedAt.textContent = clock.format(row.request.at);
-        state.append(requestedAt);
         if (row.status) {
           const http = document.createElement("span");
           http.className = "gaps-http-status";
           http.textContent = `HTTP ${row.status}`;
           http.dataset.state = row.status >= 400 ? "warning" : row.status >= 200 && row.status < 300 ? "success" : "";
+          state.append(row.status >= 400 ? "响应异常" : "已响应");
           state.append(http);
+        } else {
+          state.textContent = "已收到请求";
         }
+        const requestedAt = document.createElement("time");
+        requestedAt.className = "gaps-request-time";
+        requestedAt.dateTime = new Date(row.request.at).toISOString();
+        requestedAt.textContent = `请求 ${clock.format(row.request.at)}`;
+        item.append(requestedAt);
         if (row.play && !row.request.itemId) {
           const note = document.createElement("span");
           note.className = "gaps-request-note";
-          note.textContent = "同客户端";
-          state.append(note);
+          note.textContent = "同一播放器的请求，未提供媒体 ID";
+          item.append(note);
         }
       } else {
         state.classList.add("gaps-no-request");
-        state.textContent = recentText(row);
+        state.textContent = "未收到弹幕请求";
+        if (hasRelatedAudit(row)) {
+          const hint = document.createElement("span");
+          hint.className = "gaps-request-note";
+          hint.textContent = "宿主曾记录该播放器的弹幕接口";
+          item.append(hint);
+        }
       }
-      item.append(client, state);
       if (row.play) {
         const at = document.createElement("time");
         at.className = "gaps-play-time";
@@ -309,11 +318,17 @@
     }
   }
 
+  document.addEventListener("danmaku-diagnostic-error", () => {
+    stale = true;
+    find(".gaps-playback-empty").textContent = recent.length ? "刷新失败，以下为上次读取的记录。" : "暂时无法读取播放记录，请稍后刷新。";
+    find(".gaps-playback-empty").hidden = false;
+  });
   document.addEventListener("danmaku-diagnostic-snapshot", (event) => {
     const entries = event.detail?.entries;
     if (!Array.isArray(entries)) return;
     recent = summarizeRecent(entries);
-    find(".gaps-playback-empty").textContent = "还没有记录可识别播放器的活动。";
+    stale = false;
+    find(".gaps-playback-empty").textContent = "暂无播放记录。开始播放影片后，可在这里查看弹幕请求状态。";
     renderPlayback();
     copy.disabled = !visible.length && !recent.length;
   });

@@ -5,10 +5,7 @@ const result = get("probe-result");
 const probeLog = get("probe-log");
 const copy = get("copy");
 const error = get("load-error");
-if (window.self !== window.top) {
-  document.documentElement.classList.add("embedded");
-  document.querySelector(".page-title").classList.add("visually-hidden");
-}
+if (window.self !== window.top) document.documentElement.classList.add("embedded");
 const time = new Intl.DateTimeFormat("zh-CN", {hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23"});
 const number = new Intl.NumberFormat("zh-CN");
 const seconds = new Intl.NumberFormat("zh-CN", {maximumFractionDigits: 2});
@@ -268,19 +265,38 @@ function requestBody(activity, timelineOpen) {
   if (sources.length) {
     const list = element("ul", "log-source-results");
     list.setAttribute("aria-label", "弹幕来源结果");
-    for (const item of sources) {
+    const durations = sources.map(({matchTime, readTime}) => {
+      const times = [matchTime, readTime].filter(Number.isFinite);
+      return times.length ? times.reduce((total, ms) => total + ms, 0) : null;
+    });
+    const longest = Math.max(...durations);
+    const compare = longest > 0 && durations.filter(Number.isFinite).length > 1;
+    for (const [index, item] of sources.entries()) {
       const row = element("li", "log-source-result");
       row.append(element("span", "log-source-name", `来源 ${item.ordinal}`));
       const status = element("span", "log-source-state", item.label);
       status.dataset.state = item.state;
       row.append(status);
-      const total = [item.matchTime, item.readTime].filter(Number.isFinite);
-      const timing = total.length ? duration(total.reduce((sum, ms) => sum + ms, 0)) : "";
-      const detail = [item.failure, ...item.notes, timing].filter(Boolean).join(" · ");
+      const elapsed = durations[index];
+      if (elapsed !== null) {
+        if (compare) {
+          const meter = element("meter", "log-source-meter");
+          meter.dataset.state = item.state;
+          meter.setAttribute("aria-hidden", "true");
+          meter.max = longest;
+          meter.value = elapsed;
+          meter.title = "匹配和读取用时，按本次最慢的来源对比";
+          row.append(meter);
+        }
+        row.append(element("span", "log-source-time", duration(elapsed)));
+      }
+      const detail = [item.failure, ...item.notes].filter(Boolean).join(" · ");
       if (detail) row.append(element("small", "log-source-note", detail));
       list.append(row);
     }
-    body.append(element("h4", "log-source-heading", owner ? "共用查询的来源结果" : "来源结果"), list);
+    const heading = element("h4", "log-source-heading", owner ? "共用查询的来源结果" : "来源结果");
+    if (compare) heading.append(element("span", "detail-status", "匹配与读取耗时"));
+    body.append(heading, list);
   }
   const sourceFailure = sources.some((item) => item.state === "warning");
   const warning = !shared && !sourceFailure && steps.findLast((row) => row.event !== "request.end" && isWarning(row));
@@ -345,6 +361,7 @@ function avatarURL(id) {
 
 function userAvatar(user) {
   const avatar = element("span", "log-avatar", user.id ? Array.from(user.name)[0] : user.key === "system" ? "系" : "?");
+  if (user.id) avatar.dataset.tone = String(Array.from(user.id).reduce((n, ch) => (31 * n + ch.charCodeAt(0)) % 4, 0));
   avatar.setAttribute("aria-hidden", "true");
   if (!/^[a-z\d_-]{1,160}$/i.test(user.id) || user.id === "0") return avatar;
   avatarURL(user.id).then((url) => {
@@ -371,6 +388,7 @@ function accountItem(user, active, duplicateName) {
   button.dataset.userKey = user.key;
   button.setAttribute("aria-pressed", String(active));
   const identity = element("span", "log-account-name");
+  button.title = user.name;
   const count = `${number.format(user.activities.length)} 条活动`;
   const detail = duplicateName ? `#${user.id} · ${count}` : count;
   identity.append(element("strong", "", user.name), element("small", "", detail));
@@ -498,7 +516,7 @@ function renderLogs({resetHistory = false} = {}) {
   logWorkspace.hidden = !count || startup;
   if (startup) {
     const configured = sole.fields.sourceCount;
-    const facts = [Number.isInteger(configured) && `${configured} 个来源`,
+    const facts = [Number.isInteger(configured) && `启动时有 ${configured} 个来源`,
       typeof sole.fields.apiEnabled === "boolean" && `手动接入${sole.fields.apiEnabled ? "已开启" : "未开启"}`].filter(Boolean);
     logStartup.replaceChildren(element("strong", "", "插件已启动"),
       element("small", "", facts.join(" · ")), logTime(sole.at, "log-time"));
@@ -652,6 +670,10 @@ function renderSnapshot(snapshot) {
   source.disabled = run.disabled = !sourceCount || testing;
   probeLog.hidden = !entries.some((row) => row.requestId === probeRequest);
   get("api-status").textContent = snapshot.apiEnabled ? "已配置密钥" : "未配置密钥";
+  const hint = get("probe-hint");
+  hint.hidden = sourceCount > 0;
+  hint.textContent = sourceCount ? "" : "请先添加并保存弹幕来源。";
+  get("probe-form").hidden = !sourceCount;
   document.dispatchEvent(new CustomEvent("danmaku-diagnostic-snapshot", {detail: {entries}}));
 }
 
@@ -677,6 +699,7 @@ async function checkPluginUpdate(manual = false) {
   const status = get("plugin-update-status");
   button.setAttribute("aria-disabled", "true");
   if (manual) {
+    link.hidden = true;
     status.classList.remove("visually-hidden");
     status.removeAttribute("data-state");
     status.textContent = "正在检查更新…";
@@ -717,6 +740,7 @@ function reload() {
   }).catch((failure) => {
     error.textContent = failure.message;
     error.hidden = false;
+    document.dispatchEvent(new Event("danmaku-diagnostic-error"));
   }).finally(() => {
     waiting = null;
   });
@@ -762,6 +786,7 @@ get("probe-form").addEventListener("submit", async (event) => {
 });
 
 async function copyEntries(rows, button, label) {
+  const caption = button.querySelector("span") || button;
   const content = rows.map((row) => {
     const details = formattedFields(row.fields);
     return [row.at, `#${row.requestId}`, row.message, details].filter(Boolean).join("  ");
@@ -770,7 +795,7 @@ async function copyEntries(rows, button, label) {
     if (!navigator.clipboard) throw new Error("clipboard unavailable");
     await navigator.clipboard.writeText(content);
     get("copy-status").textContent = "日志已复制";
-    button.textContent = "已复制";
+    caption.textContent = "已复制";
   } catch {
     const link = document.createElement("a");
     const blob = URL.createObjectURL(new Blob([content], {type: "text/plain;charset=utf-8"}));
@@ -779,9 +804,9 @@ async function copyEntries(rows, button, label) {
     link.click();
     setTimeout(() => URL.revokeObjectURL(blob), 1000);
     get("copy-status").textContent = "日志已下载";
-    button.textContent = "已下载";
+    caption.textContent = "已下载";
   }
-  setTimeout(() => { button.textContent = label; }, 2000);
+  setTimeout(() => { caption.textContent = label; }, 2000);
 }
 
 copy.addEventListener("click", () => copyEntries(entries, copy, "复制日志"));
