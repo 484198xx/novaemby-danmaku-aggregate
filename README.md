@@ -2,7 +2,14 @@
 
 弹幕聚合把 NovaEmby 的多个弹幕源收在一处。插件按电影名称和年份，或剧名、季号与集号匹配弹幕，缓存结果，再通过 NovaEmby 提供给播放器。
 
-> 最新正式版为 [**0.1.24**](https://github.com/484198xx/novaemby-danmaku-aggregate/releases/tag/danmaku-aggregate-v0.1.24)。从源码构建正式版时，请使用 [0.1.24 标签](https://github.com/484198xx/novaemby-danmaku-aggregate/tree/danmaku-aggregate-v0.1.24)。主分支对应 0.2.1 开发版。
+> 最新正式版为 [**0.1.25**](https://github.com/484198xx/novaemby-danmaku-aggregate/releases/tag/danmaku-aggregate-v0.1.25)。从源码构建正式版时，请使用 [0.1.25 标签](https://github.com/484198xx/novaemby-danmaku-aggregate/tree/danmaku-aggregate-v0.1.25)。主分支对应 0.2.1 开发版。
+
+## 0.1.25 更新日志
+
+- 宽屏并排显示弹幕来源与播放器诊断，手机可从顶部直接查看请求日志。来源较多时，电脑默认显示前三个，手机默认显示前两个，展开即可编辑其余来源。
+- 地址框默认隐藏路径和查询参数，点击或用键盘聚焦可查看完整地址。三种聚合策略并排显示，修改后统一保存。
+- 配置填错时在对应行提示。保存失败会保留输入，区分读取与写入错误，服务器提供请求编号时可据此排查。
+- 请求详情按同一次查询中各来源的匹配和读取耗时绘制对比条。开播、收到请求以及 HTTP 响应分开显示。
 
 ## 0.1.24 更新日志
 
@@ -40,14 +47,14 @@
 
 ## 安装和配置
 
-1. 在已激活插件功能的 NovaEmby 0.17.48 或更新版本中打开「插件 → 上传安装」，上传 [`danmaku-aggregate-0.1.24.zip`](https://github.com/484198xx/novaemby-danmaku-aggregate/releases/download/danmaku-aggregate-v0.1.24/danmaku-aggregate-0.1.24.zip) 并启用。ZIP 内含 Linux amd64 和 arm64 两种入口。已有 0.1.4 或更早版本时，先完成下面的升级步骤。
+1. 在已激活插件功能的 NovaEmby 0.17.48 或更新版本中打开「插件 → 上传安装」，上传 [`danmaku-aggregate-0.1.25.zip`](https://github.com/484198xx/novaemby-danmaku-aggregate/releases/download/danmaku-aggregate-v0.1.25/danmaku-aggregate-0.1.25.zip) 并启用。ZIP 内含 Linux amd64 和 arm64 两种入口。已有 0.1.4 或更早版本时，先完成下面的升级步骤。
 2. 打开左侧「插件 → 弹幕播放诊断」，在「弹幕来源」逐个添加公益或自建的弹弹play兼容 API。名称可选，地址请保留上游需要的路径前缀和访问码。最多配置 8 个源。
-3. 选择「合并去重」或「按优先级回退」，然后保存。回退模式从上到下寻找第一个有弹幕的源。只有一个源时直接查询该源。
+3. 只有一个来源时直接保存。添加多个来源后，选择「合并去重」「快速聚合」或「按优先级回退」，再点击「保存配置」。回退模式从上到下寻找第一个有弹幕的源。
 
 ### 从 0.1.4 或更早版本升级
 
 1. 先上传 [`danmaku-aggregate-0.1.5.zip`](https://github.com/484198xx/novaemby-danmaku-aggregate/releases/download/danmaku-aggregate-v0.1.8/danmaku-aggregate-0.1.5.zip) 过渡版并确认正在运行。打开「弹幕播放诊断」，确认原有来源已列出且页面提示已备份旧配置。
-2. 再上传当前版本。来源和策略统一在「弹幕播放诊断」管理。插件商店的「配置」页只保留播放器手动接入密钥。NovaEmby 会丢弃从配置表单移除的旧键，过渡版会先把来源和策略迁入插件数据目录。[NovaEmby 插件开发教程](https://github.com/Mzxya/novaemby-plugins/blob/main/docs/插件开发教程.md#L423-L431)
+2. 再上传当前版本。来源和策略统一在「弹幕播放诊断」管理。播放器手动接入密钥和缓存选项在「配置」管理。NovaEmby 会丢弃从配置表单移除的旧键，过渡版会先把来源和策略迁入插件数据目录。[NovaEmby 插件开发教程](https://github.com/Mzxya/novaemby-plugins/blob/main/docs/插件开发教程.md#L423-L431)
 
 插件出厂时的弹幕源列表为空。配置的是弹幕服务 API 的基础地址，例如 `https://danmaku.example.net/访问码`。这个地址下应提供诸如 `/api/v2/match` 和 `/api/v2/comment/{episodeId}` 的接口。任意视频网站链接和单个 XML 文件地址不能直接填在源列表里。
 
