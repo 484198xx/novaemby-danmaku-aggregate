@@ -8,9 +8,9 @@
   const configEndpoint = "./source-settings";
   const nativeConfigEndpoint = "/api/v1/admin/plugins/danmaku-aggregate/config";
   const modeNotes = {
-    merge: "合并各来源的弹幕，自动去重。",
-    fallback: "从上到下查询，采用首个有弹幕的来源。",
-    progressive: "收到首批弹幕后最多再等 1 秒，合并去重后返回。启用缓存时，晚到的弹幕会补入缓存。",
+    merge: "汇总各来源的弹幕，自动去重。",
+    fallback: "从上到下依次查询，找到弹幕就停止。",
+    progressive: "首批弹幕返回后最多再等 1 秒。开启缓存时，晚到的弹幕会补入缓存。",
   };
   root.classList.add("source-manager");
   root.innerHTML = `
@@ -26,8 +26,8 @@
         <div class="source-table" hidden>
           <div class="source-columns" aria-hidden="true">
             <span>顺序</span>
-            <span>名称<small>（选填）</small></span>
-            <span>API 基础地址</span>
+            <span>来源名称</span>
+            <span>API 地址</span>
             <span class="source-limit-column" title="此来源可同时处理的请求数（1–8）">并发上限</span>
             <span>操作</span>
           </div>
@@ -44,7 +44,7 @@
           <div class="source-mode" role="radiogroup" aria-labelledby="source-mode-label" aria-describedby="source-mode-note">
             <label><input type="radio" name="mode" value="merge" checked><span>合并去重</span></label>
             <label><input type="radio" name="mode" value="progressive"><span>快速聚合</span></label>
-            <label><input type="radio" name="mode" value="fallback"><span>按优先级回退</span></label>
+            <label><input type="radio" name="mode" value="fallback"><span>优先级回退</span></label>
           </div>
           <p id="source-mode-note" aria-live="polite"></p>
         </div>
@@ -58,7 +58,7 @@
         <div class="source-actions">
           <button class="source-reload" type="button" hidden>重试读取</button>
           <button class="source-discard" type="button" hidden disabled>放弃修改</button>
-          <button class="source-save primary" type="submit" hidden disabled>保存配置</button>
+          <button class="source-save primary" type="submit" hidden disabled>保存来源</button>
         </div>
       </div>
     </form>
@@ -71,16 +71,18 @@
         </label>
         <label class="source-url">
           <span class="source-field-label">API 基础地址</span>
-          <span class="source-address">
-            <input type="url" placeholder="https://域名/访问码" aria-describedby="source-address-note" autocomplete="off" spellcheck="false" required>
-            <span class="source-preview" aria-hidden="true"></span>
-          </span>
+          <input type="text" inputmode="url" placeholder="https://域名/访问码" aria-describedby="source-address-note" autocomplete="off" spellcheck="false" required>
         </label>
-        <label class="source-concurrency" title="此来源可同时处理的请求数（1–8）">
-          <span class="source-field-label">并发上限</span>
-          <input type="number" min="1" max="${maxConcurrency}" step="1" inputmode="numeric" required>
-        </label>
+        <div class="source-concurrency" title="此来源可同时处理的请求数（1–8）">
+          <span class="source-field-label">并发</span>
+          <div class="limit-adjust">
+            <button type="button" data-action="less" title="降低并发"><svg class="icon" aria-hidden="true"><use href="#i-minus"/></svg></button>
+            <input type="number" min="1" max="${maxConcurrency}" step="1" inputmode="numeric" required>
+            <button type="button" data-action="more" title="增加并发"><svg class="icon" aria-hidden="true"><use href="#i-plus"/></svg></button>
+          </div>
+        </div>
         <div class="source-row-actions">
+          <button class="source-edit" type="button" data-action="edit" title="编辑名称和地址"><svg class="icon" aria-hidden="true"><use href="#i-edit"/></svg></button>
           <button class="source-move" type="button" data-action="up" title="上移"><svg class="icon" aria-hidden="true"><use href="#i-up"/></svg></button>
           <button class="source-move" type="button" data-action="down" title="下移"><svg class="icon down" aria-hidden="true"><use href="#i-up"/></svg></button>
           <button class="source-remove" type="button" data-action="remove" title="移除"><svg class="icon" aria-hidden="true"><use href="#i-remove"/></svg></button>
@@ -131,6 +133,9 @@
   });
   compact.addEventListener("change", () => {
     if (list.contains(document.activeElement)) expanded = true;
+    list.querySelectorAll(".source-url input").forEach((input, index) => {
+      if (document.activeElement !== input) previewAddress(input, draft[index].url);
+    });
     updateVisibility();
   });
 
@@ -200,21 +205,30 @@
     if (!conflict) showFeedback(changed ? "有未保存的修改" : "");
   }
 
-  // Only render the origin in the unfocused preview. Keep the full address in the editable field.
-  function previewAddress(input) {
-    const preview = input.nextElementSibling;
-    let text = "";
-    try {
-      const url = new URL(input.value);
-      if (/^https?:$/.test(url.protocol) && (url.pathname !== "/" || url.search || url.username || url.password || url.hash)) {
-        text = url.origin + "/••••";
-      }
-    } catch {}
-    preview.textContent = text;
-    input.parentElement.toggleAttribute("data-masked", Boolean(text));
-    input.title = text ? "点击查看和编辑完整地址" : "";
+  function updateLimit(row) {
+    const input = row.querySelector(".source-concurrency input");
+    row.querySelector('[data-action="less"]').disabled = input.valueAsNumber <= 1;
+    row.querySelector('[data-action="more"]').disabled = input.valueAsNumber >= maxConcurrency;
   }
 
+  // Keep private paths in the draft, not underneath transparent text.
+  // Only reveal them while the corresponding field is being edited.
+  function previewAddress(input, value) {
+    input.title = "";
+    if (!value.trim()) {
+      input.value = "";
+      return;
+    }
+    try {
+      const url = new URL(value);
+      if (!/^https?:$/.test(url.protocol)) throw new Error();
+      const masked = url.pathname !== "/" || url.search || url.username || url.password || url.hash;
+      input.value = compact.matches ? url.host + (masked ? "/••" : "") : url.origin + (masked ? "/••••" : "");
+      input.title = "点击查看和编辑完整地址";
+    } catch {
+      input.value = "地址无效，点击修改";
+    }
+  }
   function renderRows() {
     const rows = document.createDocumentFragment();
     draft.forEach((entry, index) => {
@@ -228,15 +242,21 @@
         input.value = entry[field];
         input.setAttribute("aria-label", `来源 ${number} ${label}`);
         if (field === "url") {
-          previewAddress(input);
-          input.addEventListener("blur", () => previewAddress(input));
+          previewAddress(input, entry.url);
+          input.addEventListener("focus", () => { input.value = entry.url; });
+          input.addEventListener("blur", () => previewAddress(input, entry.url));
         }
         input.addEventListener("input", () => {
           entry[field] = input.value;
+          if (field === "concurrency") updateLimit(row);
           clearValidation();
           edited();
         });
       }
+      row.querySelector('[data-action="edit"]').setAttribute("aria-label", `编辑来源 ${number}`);
+      row.querySelector('[data-action="less"]').setAttribute("aria-label", `降低来源 ${number} 并发上限`);
+      row.querySelector('[data-action="more"]').setAttribute("aria-label", `增加来源 ${number} 并发上限`);
+      updateLimit(row);
       const up = row.querySelector('[data-action="up"]');
       const down = row.querySelector('[data-action="down"]');
       up.disabled = index === 0;
@@ -349,6 +369,20 @@
     if (!button) return;
     const index = Number(button.closest(".source-row").dataset.index);
     const action = button.dataset.action;
+    if (action === "edit") {
+      const field = list.children[index].querySelector(".source-name input");
+      field.focus();
+      field.select();
+      return;
+    }
+    if (action === "more" || action === "less") {
+      const input = list.children[index].querySelector(".source-concurrency input");
+      if (action === "more") input.stepUp();
+      else input.stepDown();
+      input.dispatchEvent(new Event("input", {bubbles: true}));
+      if (button.disabled) input.focus({preventScroll: true});
+      return;
+    }
     if (action === "remove") {
       draft.splice(index, 1);
       renderRows();
@@ -440,7 +474,7 @@
       footer.scrollIntoView({block: "nearest"});
     } finally {
       pending = false;
-      save.textContent = "保存配置";
+      save.textContent = "保存来源";
       updateControls();
       if (save.hidden && (document.activeElement === form || document.activeElement === document.body)) {
         (conflict ? reload : add.disabled ? find(".source-mode input:checked") : add).focus({preventScroll: true});

@@ -5,12 +5,77 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"reflect"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 )
+
+func TestProgressiveWithoutCacheStopsSlowSourcesAndReplaysFresh(t *testing.T) {
+	const file = "长夜 S02E01"
+	var reads, slowReads atomic.Int32
+	slowCanceled := make(chan struct{})
+	releaseServer := make(chan struct{})
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /{name}/api/v2/match", func(w http.ResponseWriter, _ *http.Request) {
+		fmt.Fprint(w, `{"isMatched":true,"matches":[{"episodeId":10}]}`)
+	})
+	mux.HandleFunc("GET /fast/api/v2/comment/10", func(w http.ResponseWriter, _ *http.Request) {
+		fmt.Fprintf(w, `{"comments":[{"p":"1,1,1","m":"fresh-%d"}]}`, reads.Add(1))
+	})
+	mux.HandleFunc("GET /slow/api/v2/comment/10", func(w http.ResponseWriter, r *http.Request) {
+		if slowReads.Add(1) == 1 {
+			select {
+			case <-r.Context().Done():
+				close(slowCanceled)
+			case <-releaseServer:
+			}
+			return
+		}
+		fmt.Fprint(w, `{"comments":[{"p":"3,1,1","m":"recovered"}]}`)
+	})
+	server := httptest.NewServer(mux)
+	defer server.Close()
+	defer close(releaseServer)
+	sources := []source{{URL: server.URL + "/fast", Concurrency: 1}, {URL: server.URL + "/slow", Concurrency: 1}}
+	client := sourceClient{client: server.Client(), limiter: newSourceLimiter(sources)}
+	agg := newAggregatorWithCachePolicy(t.TempDir(), client, false, aggregateCacheTTL)
+	ctx, cancel := context.WithTimeout(t.Context(), 6*time.Second)
+	defer cancel()
+	var log diagnosticLog
+	started := time.Now()
+	first, err := agg.resolve(log.start(ctx), sources, "progressive", file)
+	if err != nil || len(first) != 1 || first[0].Text != "fresh-1" || time.Since(started) < progressiveWindow {
+		t.Fatalf("first playback before merge window or incorrect result: %v, %v", first, err)
+	}
+	select {
+	case <-slowCanceled:
+	case <-ctx.Done():
+		t.Fatal("uncached playback kept waiting for a slow source")
+	}
+	// A now-responsive source must be admitted on the very next playback.
+	next, err := agg.resolve(log.start(ctx), sources, "progressive", file)
+	if err != nil || len(next) != 2 || next[0].Text != "fresh-2" || next[1].Text != "recovered" {
+		t.Fatalf("replay reused an old result or held a permit: %v, %v", next, err)
+	}
+	stops := 0
+	for _, row := range log.snapshot() {
+		switch row.Event {
+		case "aggregate.progressive.stopped":
+			stops++
+			if row.Fields["stoppedSourceCount"] != 1 {
+				t.Errorf("wrong source count: %v", row.Fields)
+			}
+		case "aggregate.preview", "aggregate.cache.hit", "aggregate.cache.write", "aggregate.comments.error", "aggregate.match.error", "aggregate.source.skipped":
+			t.Errorf("unexpected event: %s", row.Event)
+		}
+	}
+	if _, err := os.Stat(agg.cacheDir); !os.IsNotExist(err) || stops != 1 {
+		t.Fatalf("cache directory check: %v, logged %d stops", err, stops)
+	}
+}
 
 func TestProgressiveReturnsEarlyAndCachesLateComments(t *testing.T) {
 	const fileName = "节目 S01E02"
@@ -72,7 +137,7 @@ func TestProgressiveReturnsEarlyAndCachesLateComments(t *testing.T) {
 		t.Fatalf("overlapping response = %+v, %v with %d match calls, want the shared first response", repeat, err, matchingCalls.Load())
 	}
 
-	key := aggregateCacheKey(sources, "progressive", fileName, -1, 0)
+	key := aggregateCacheKey(sources, "progressive", singleMatch(fileName), -1, 0)
 	agg.mu.Lock()
 	flight := agg.inflight[key]
 	agg.mu.Unlock()

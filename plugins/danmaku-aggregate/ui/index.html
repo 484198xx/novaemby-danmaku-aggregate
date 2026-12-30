@@ -6,10 +6,12 @@
   <meta name="color-scheme" content="light dark">
   <title>弹幕播放诊断</title>
   <link rel="stylesheet" href="./diagnostics.css">
+  <link rel="stylesheet" href="./ai.css">
   <link rel="stylesheet" href="./sources.css">
   <link rel="stylesheet" href="./gaps.css">
   <script src="./gaps.js" defer></script>
   <script src="./diagnostics.js" defer></script>
+  <script src="./ai.js" defer></script>
   <script src="./sources.js" defer></script>
 </head>
 <body>
@@ -27,6 +29,11 @@
     <symbol id="i-search" viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m16 16 5 5"/></symbol>
     <symbol id="i-warning" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7.5v5m0 4v-.1"/></symbol>
     <symbol id="i-check" viewBox="0 0 24 24"><path d="m4 12 5 5L20 6"/></symbol>
+    <symbol id="i-spark" viewBox="0 0 24 24"><path d="M10 3c1.4 6.7 2.3 7.6 9 9-6.7 1.4-7.6 2.3-9 9-1.4-6.7-2.3-7.6-9-9 6.7-1.4 7.6-2.3 9-9ZM19 2v5m-2.5-2.5h5M20 17v4m-2-2h4"/></symbol>
+    <symbol id="i-info" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 11v5m0-9v.2"/></symbol>
+    <symbol id="i-minus" viewBox="0 0 24 24"><path d="M5 12h14"/></symbol>
+    <symbol id="i-edit" viewBox="0 0 24 24"><path d="m4 15 12-12a2 2 0 0 1 3 0l2 2a2 2 0 0 1 0 3L9 20l-6 1zM14 5l5 5"/></symbol>
+    <symbol id="i-audit" viewBox="0 0 24 24"><path d="M5 3h14v18H5zM9 8h6m-6 4h6m-6 4h3"/></symbol>
   </svg>
   <main id="top">
     <header class="page-header">
@@ -36,103 +43,164 @@
           <path d="M9 11h16a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2h-6l-5 4v-4h-4M7 15.5h11m-9 3.7h5m4 0h4" fill="none" stroke="var(--accent-ink)" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
         </svg>
         <h1 class="page-title">弹幕聚合</h1>
+        {{if .Version}}<span id="plugin-installed-version"><span class="visually-hidden">当前版本 </span>v{{.Version}}</span>{{end}}
       </div>
-      <a class="log-jump" href="#request-logs">查看日志<svg class="icon down" aria-hidden="true"><use href="#i-up"/></svg></a>
       {{if .Version}}
       <div class="plugin-version">
         <a class="plugin-update" id="plugin-update" target="_blank" rel="noopener noreferrer" hidden>
           <span id="plugin-update-label"></span><svg class="icon" aria-hidden="true"><use href="#i-up"/></svg>
         </a>
         <div class="version-current">
-          <span id="plugin-installed-version"><span class="visually-hidden">当前版本 </span>v{{.Version}}</span>
           <button class="plugin-update-check" id="plugin-update-check" type="button" aria-label="检查更新" title="检查更新"><svg class="icon" aria-hidden="true"><use href="#i-refresh"/></svg><span>检查更新</span></button>
         </div>
         <p class="plugin-update-status" id="plugin-update-status" role="status"></p>
       </div>
       {{end}}
+      <a class="log-jump" href="#request-logs">查看日志<svg class="icon down" aria-hidden="true"><use href="#i-up"/></svg></a>
     </header>
 
-    <div class="overview">
-      <div class="source-panel panel">
-        <section id="source-manager" aria-labelledby="source-manager-title"></section>
-
-        <div class="diagnostic-tools">
-          <details class="probe" id="source-probe">
-            <summary><svg class="icon" aria-hidden="true"><use href="#i-probe"/></svg>单源测试</summary>
-            <div class="source-tool-body">
-              <p id="probe-hint" class="probe-hint" hidden></p>
-              <form id="probe-form">
-                <label>弹幕源
-                  <select id="probe-source" required disabled><option value="">等待加载</option></select>
-                </label>
-                <label>片名或文件名
-                  <input id="probe-title-input" maxlength="180" placeholder="例如 作品名 S01E02" required>
-                </label>
-                <button class="primary" id="probe-run" disabled>测试弹幕源</button>
-              </form>
-              <div class="probe-feedback">
-                <p id="probe-result" class="probe-result" role="status" hidden></p>
-                <button id="probe-log" type="button" hidden>查看本次日志</button>
-              </div>
-            </div>
-          </details>
-
-          <details class="player-help">
-            <summary><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg>播放器接入<span id="api-status" class="detail-status"></span></summary>
-            <div class="source-tool-body">
-              <p><strong>自动接入</strong>Hills、SenPlayer 和 Rex 登录媒体库并打开弹幕开关后，可直接获取弹幕。</p>
-              <p><strong>手动接入</strong>在插件设置中配置接入密钥，再将下方地址填入 Yamby 等播放器的「自定义弹幕 API」。</p>
-              <code>https://你的-NovaEmby-地址/api/danmu-source/你的接入密钥</code>
-            </div>
-          </details>
+    <section id="ai-settings" class="panel ai-panel" aria-labelledby="ai-title">
+      <form id="ai-form" autocomplete="off" novalidate>
+        <div class="ai-heading">
+          <h2 id="ai-title"><svg class="icon" aria-hidden="true"><use href="#i-spark"/></svg>AI 配置</h2>
+          <label class="ai-switch">
+            <input id="ai-enabled" type="checkbox" role="switch" aria-label="启用 AI 别名补查" aria-describedby="ai-summary" disabled>
+            <span id="ai-state">读取中</span>
+          </label>
+          <p id="ai-summary">找不到作品、候选难区分或目录缺指定期数时，用 AI 查别名。<span id="ai-privacy" hidden>仅发送片名、类型和已知电影年份。测试用虚构片名，服务可能收费。</span></p>
+          <button id="ai-help-toggle" class="quiet" type="button" aria-expanded="false" aria-controls="ai-help"><svg class="icon" aria-hidden="true"><use href="#i-info"/></svg>填写说明</button>
         </div>
-      </div>
-
-      <section id="interface-gaps" class="panel" aria-labelledby="interface-gaps-title"></section>
-    </div>
-
-    <section class="log-section panel" id="request-logs" aria-labelledby="log-title" tabindex="-1">
-      <header class="log-header">
-        <div class="log-heading">
-          <h2 id="log-title"><svg class="icon" aria-hidden="true"><use href="#i-log"/></svg>请求日志</h2>
-          <span id="entries-total" class="detail-status"></span>
+        <div id="ai-help" class="tool-body" hidden>
+          <p>支持自建或兼容 OpenAI 的 Chat Completions 服务。可填 <code>http://ollama:11434/v1</code> 或完整接口地址。外网请用 HTTPS。</p>
+          <p>综艺会先按媒体库标明的期号查正片。目录里找不到这一期，才尝试用别名补查。AI 只能建议剧名，不能改季集、期号或上下段。来源超时或限流时跳过该来源。</p>
+          <p>填写服务中可用的模型 ID。无需认证可留空密钥。开启并保存后，点「测试 AI」会用虚构电影名请求一次模型，检查连接和回复格式。保存配置和单源测试不会调用 AI。</p>
+          <p>每次播放查询最多请求一次模型，只向可用的弹幕源核验新别名。已匹配、资料冲突或全部来源故障时跳过。在「请求日志」选用户和影片查看补查原因，手动测试记录在「系统与测试」。</p>
         </div>
-        <a class="back-top" href="#top" aria-label="返回顶部" title="返回顶部"><svg class="icon" aria-hidden="true"><use href="#i-up"/></svg></a>
-        <button type="button" id="copy" class="log-copy" disabled><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span>复制日志</span></button>
-      </header>
-      <p id="load-error" class="notice" role="alert" hidden></p>
-      <p id="copy-status" class="visually-hidden" aria-live="polite"></p>
-      <p id="empty" class="empty" hidden>开始播放或运行单源测试后，记录会显示在这里。</p>
-      <div id="log-startup" class="log-startup" hidden></div>
-      <div id="log-workspace" class="log-workspace" data-view="list" hidden>
-        <nav class="log-people" aria-labelledby="log-people-title">
-          <h3 class="log-pane-label" id="log-people-title">用户</h3>
-          <div class="log-user-picker">
-            <span id="log-active-avatar" aria-hidden="true"></span>
-            <select id="log-user-select" aria-labelledby="log-people-title"></select>
-          </div>
-          <ul id="log-users" class="log-user-list"></ul>
-        </nav>
-        <section class="log-history" aria-labelledby="log-history-title">
-          <h3 class="log-pane-label" id="log-history-title">活动</h3>
-          <div id="history-controls" class="log-history-controls" hidden>
-            <div class="history-query">
-              <svg class="icon" aria-hidden="true"><use href="#i-search"/></svg>
-              <input id="history-search" type="search" aria-label="搜索片名或请求编号" placeholder="片名或 #编号">
+        <fieldset id="ai-fields" disabled>
+          <legend class="visually-hidden">AI 模型服务</legend>
+          <label for="ai-url">接口地址
+            <input id="ai-url" type="url" maxlength="512" spellcheck="false" autocomplete="off" placeholder="https://api.example.com/v1">
+          </label>
+          <label for="ai-model">模型名称
+            <input id="ai-model" maxlength="128" spellcheck="false" autocomplete="off" placeholder="例如 qwen3:8b">
+          </label>
+          <div class="ai-key">
+            <div class="ai-key-header">
+              <label for="ai-key">API 密钥<span>选填</span></label>
+              <button id="ai-clear" type="button" hidden>清除密钥</button>
             </div>
-            <label class="log-issue-filter"><input id="history-issues" type="checkbox">仅异常</label>
+            <input id="ai-key" type="password" maxlength="512" autocomplete="new-password" spellcheck="false" placeholder="无需认证可留空">
           </div>
-          <ul id="entries" class="log-activity-list"></ul>
-          <p id="history-empty" class="log-history-empty" hidden>没有符合条件的活动</p>
-          <footer id="history-pages" class="log-history-pages" hidden>
-            <button id="history-prev" type="button">上一页</button>
-            <output id="history-position" aria-live="polite"></output>
-            <button id="history-next" type="button">下一页</button>
-          </footer>
-        </section>
-        <article id="log-detail" class="log-detail" aria-labelledby="log-detail-title"></article>
-      </div>
+          <div class="ai-actions">
+            <button id="ai-test" type="button" aria-describedby="ai-summary" disabled>测试 AI</button>
+            <button id="ai-save" class="primary" type="submit" disabled>保存 AI 配置</button>
+          </div>
+        </fieldset>
+        <div class="ai-feedback" hidden>
+          <p id="ai-message" role="status" aria-atomic="true"></p>
+          <button id="ai-discard" type="button" hidden>撤销修改</button>
+          <button id="ai-retry" type="button" hidden>重试读取</button>
+        </div>
+      </form>
     </section>
+
+    <section id="source-manager" class="panel" aria-labelledby="source-manager-title"></section>
+
+    <div class="panel activity-panel">
+      <section id="interface-gaps" class="interface-gaps" aria-labelledby="interface-gaps-title">
+        <div class="gaps-header">
+          <h2 id="interface-gaps-title"><svg class="icon" aria-hidden="true"><use href="#i-player"/></svg>播放器诊断</h2>
+          <p class="gaps-playback-empty">正在读取播放记录…</p>
+          <div class="diagnostic-tools">
+            <button type="button" class="quiet tool-toggle" aria-controls="source-probe" aria-expanded="false"><svg class="icon" aria-hidden="true"><use href="#i-probe"/></svg>单源测试</button>
+            <button type="button" class="quiet tool-toggle" aria-controls="player-help" aria-expanded="false"><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg>播放器接入</button>
+            <button type="button" class="quiet tool-toggle gaps-audit-header" aria-controls="gaps-audit" aria-expanded="false"><svg class="icon" aria-hidden="true"><use href="#i-audit"/></svg>接口缺口<span class="gaps-audit-summary"></span></button>
+          </div>
+          <button class="gaps-refresh" type="button" aria-label="刷新诊断" title="刷新诊断"><svg class="icon" aria-hidden="true"><use href="#i-refresh"/></svg><span>刷新</span></button>
+        </div>
+        <div class="tool-body probe" id="source-probe" hidden>
+          <p id="probe-hint" class="probe-hint" hidden></p>
+          <form id="probe-form">
+            <label>弹幕源
+              <select id="probe-source" required disabled><option value="">等待加载</option></select>
+            </label>
+            <label>片名或文件名
+              <input id="probe-title-input" maxlength="180" placeholder="例如 作品名 S01E02" required>
+            </label>
+            <button class="primary" id="probe-run" disabled>测试弹幕源</button>
+          </form>
+          <div class="probe-feedback">
+            <p id="probe-result" class="probe-result" role="status" hidden></p>
+            <button id="probe-log" type="button" hidden>查看本次日志</button>
+          </div>
+        </div>
+        <div class="tool-body player-help" id="player-help" hidden>
+          <p><strong>自动接入</strong>Hills、SenPlayer、Rex、CapyPlayer 和 WWPlayer 支持免填弹幕 API。管理员配好来源后，登录媒体库并打开播放器的弹幕开关即可。</p>
+          <p><strong>手动接入</strong><span id="api-status"></span>在「插件设置」配置播放器接入密钥，再将下方地址填入 Yamby 等播放器的「自定义弹幕 API」。</p>
+          <code>https://你的-NovaEmby-地址/api/danmu-source/你的接入密钥</code>
+        </div>
+        <div id="gaps-audit" class="tool-body gaps-audit-body" hidden>
+          <div class="gaps-actions">
+            <label class="visually-hidden" for="gaps-scope">接口统计范围</label>
+            <select class="gaps-scope" id="gaps-scope" disabled>
+              <option value="danmaku">弹幕相关</option>
+              <option value="all">全部接口</option>
+            </select>
+            <button class="gaps-copy" type="button" disabled>复制诊断</button>
+          </div>
+          <p class="gaps-status" role="status">正在读取宿主接口统计…</p>
+          <div class="gaps-columns" aria-hidden="true" hidden>
+            <span>方法与路径</span><span>客户端</span><span>接口最后触发</span><span>总次数</span>
+          </div>
+          <ul class="gaps-list" aria-label="宿主未实现接口记录"></ul>
+          <p class="gaps-copy-feedback" role="status" hidden></p>
+        </div>
+        <ul class="gaps-playback" aria-label="各播放器最近活动"></ul>
+      </section>
+
+      <section class="log-section" id="request-logs" aria-labelledby="log-title" tabindex="-1">
+        <header class="log-header">
+          <div class="log-heading">
+            <h2 id="log-title"><svg class="icon" aria-hidden="true"><use href="#i-log"/></svg>请求日志</h2>
+            <span id="entries-total" class="detail-status"></span>
+          </div>
+          <div id="log-startup" class="log-startup" hidden></div>
+          <a class="back-top" href="#top" aria-label="返回顶部" title="返回顶部"><svg class="icon" aria-hidden="true"><use href="#i-up"/></svg></a>
+          <button type="button" id="copy" class="log-copy" disabled><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span>复制日志</span></button>
+        </header>
+        <p id="load-error" class="notice" role="alert" hidden></p>
+        <p id="copy-status" class="visually-hidden" aria-live="polite"></p>
+        <p id="empty" class="empty" hidden>开始播放或运行单源测试后，记录会显示在这里。</p>
+        <div id="log-workspace" class="log-workspace" data-view="list" hidden>
+          <nav class="log-people" aria-labelledby="log-people-title">
+            <h3 class="log-pane-label" id="log-people-title">用户</h3>
+            <div class="log-user-picker">
+              <span id="log-active-avatar" aria-hidden="true"></span>
+              <select id="log-user-select" aria-labelledby="log-people-title"></select>
+            </div>
+            <ul id="log-users" class="log-user-list"></ul>
+          </nav>
+          <section class="log-history" aria-labelledby="log-history-title">
+            <h3 class="log-pane-label" id="log-history-title">活动</h3>
+            <div id="history-controls" class="log-history-controls" hidden>
+              <div class="history-query">
+                <svg class="icon" aria-hidden="true"><use href="#i-search"/></svg>
+                <input id="history-search" type="search" aria-label="搜索片名或请求编号" placeholder="片名或 #编号">
+              </div>
+              <label class="log-issue-filter"><input id="history-issues" type="checkbox">仅异常</label>
+            </div>
+            <ul id="entries" class="log-activity-list"></ul>
+            <p id="history-empty" class="log-history-empty" hidden>没有符合条件的活动</p>
+            <footer id="history-pages" class="log-history-pages" hidden>
+              <button id="history-prev" type="button">上一页</button>
+              <output id="history-position" aria-live="polite"></output>
+              <button id="history-next" type="button">下一页</button>
+            </footer>
+          </section>
+          <article id="log-detail" class="log-detail" aria-labelledby="log-detail-title"></article>
+        </div>
+      </section>
+    </div>
   </main>
 </body>
 </html>

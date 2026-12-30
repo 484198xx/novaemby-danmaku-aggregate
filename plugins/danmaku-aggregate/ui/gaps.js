@@ -2,7 +2,7 @@
   const root = document.getElementById("interface-gaps");
   if (!root) return;
 
-  const knownPlayers = ["Hills", "SenPlayer", "Yamby", "Switchfin", "Infuse", "VidHub", "WWPlayer", "Rex"];
+  const knownPlayers = ["Hills", "SenPlayer", "CapyPlayer", "Yamby", "Switchfin", "Infuse", "VidHub", "WWPlayer", "Rex"];
   const knownPlatforms = [["Android TV", /android[\s_-]*tv/i], ["Android", /\bandroid\b/i],
     ["Windows", /\bwindows\b/i], ["Apple TV", /\b(?:tvos|apple tv)\b/i], ["iOS", /\b(?:ios|iphone|ipad)\b/i],
     ["macOS", /\b(?:macos|mac os)\b/i]];
@@ -15,39 +15,29 @@
   const secretSegments = new Set(["danmu-source", "apikey", "api-key", "api_key", "accesskey", "access_key", "token", "tokens",
     "key", "password", "secret", "authorization", "auth", "authentication"]);
 
-  root.classList.add("interface-gaps");
-  root.innerHTML = `
-    <div class="gaps-header">
-      <h2 id="interface-gaps-title"><svg class="icon" aria-hidden="true"><use href="#i-player"/></svg>播放器诊断</h2>
-      <button class="gaps-refresh" type="button" aria-label="刷新诊断"><svg class="icon" aria-hidden="true"><use href="#i-refresh"/></svg>刷新</button>
-    </div>
-    <div class="gaps-playback-block">
-      <p class="gaps-playback-empty">正在读取播放记录…</p>
-      <ul class="gaps-playback" aria-label="各播放器最近活动"></ul>
-    </div>
-    <details class="gaps-audit">
-      <summary class="gaps-audit-header">
-        <span>接口缺口</span>
-        <span class="gaps-audit-summary">读取中</span>
-      </summary>
-      <div class="gaps-audit-body">
-        <div class="gaps-actions">
-          <label class="visually-hidden" for="gaps-scope">接口统计范围</label>
-          <select class="gaps-scope" id="gaps-scope" disabled>
-            <option value="danmaku">弹幕相关</option>
-            <option value="all">全部接口</option>
-          </select>
-          <button class="gaps-copy" type="button" disabled>复制诊断</button>
-        </div>
-        <p class="gaps-status" role="status">正在读取宿主接口统计…</p>
-        <div class="gaps-columns" aria-hidden="true" hidden>
-          <span>方法与路径</span><span>客户端</span><span>接口最后触发</span><span>总次数</span>
-        </div>
-        <ul class="gaps-list" aria-label="宿主未实现接口记录"></ul>
-        <p class="gaps-copy-feedback" role="status" hidden></p>
-      </div>
-    </details>`;
-
+  const tools = Array.from(root.querySelectorAll(".tool-toggle"));
+  function setTool(button, open) {
+    button.setAttribute("aria-expanded", String(open));
+    document.getElementById(button.getAttribute("aria-controls")).hidden = !open;
+  }
+  for (const button of tools) {
+    button.addEventListener("click", () => {
+      const open = button.getAttribute("aria-expanded") === "false";
+      for (const other of tools) setTool(other, open && other === button);
+      if (open) {
+        const panel = document.getElementById(button.getAttribute("aria-controls"));
+        if (button.matches(":focus-visible")) panel.querySelector("select:enabled, input:enabled, button:enabled")?.focus({preventScroll: true});
+        panel.scrollIntoView({block: "nearest"});
+      }
+    });
+  }
+  root.addEventListener("keydown", (event) => {
+    if (event.key !== "Escape") return;
+    const active = tools.find((button) => button.getAttribute("aria-expanded") === "true");
+    if (!active) return;
+    setTool(active, false);
+    active.focus();
+  });
   const find = (selector) => root.querySelector(selector);
   const refresh = find(".gaps-refresh");
   const copy = find(".gaps-copy");
@@ -154,6 +144,7 @@
         requests.push({client, at, userId, itemId: String(row.fields?.itemId ?? ""), id: row.requestId});
       }
       if (row.event === "request.end") statuses.set(row.requestId, integer(row.fields?.status));
+      if (row.event === "request.canceled") statuses.set(row.requestId, "canceled");
     }
     const watched = new Set([...playback.keys(), ...requests.map(({client}) => client).filter(Boolean)]);
     return [...watched].map((client) => {
@@ -181,7 +172,7 @@
   function recentText(recentRow) {
     const {request, status: requestStatus} = recentRow;
     if (request) {
-      const http = requestStatus ? ` · HTTP ${requestStatus}` : "";
+      const http = requestStatus === "canceled" ? " · 已取消" : requestStatus ? ` · HTTP ${requestStatus}` : "";
       const note = recentRow.play && !request.itemId ? " · 同客户端" : "";
       return `已收到弹幕请求 ${clock.format(request.at)}${http}${note}`;
     }
@@ -200,7 +191,9 @@
       state.className = "gaps-player-state";
       item.append(client, state);
       if (row.request) {
-        if (row.status) {
+        if (row.status === "canceled") {
+          state.textContent = "请求已取消";
+        } else if (row.status) {
           const http = document.createElement("span");
           http.className = "gaps-http-status";
           http.textContent = `HTTP ${row.status}`;
@@ -249,21 +242,23 @@
     find(".gaps-columns").hidden = !visible.length;
     scope.disabled = !loaded;
     copy.disabled = !visible.length && !recent.length;
-    auditSummary.dataset.state = status.dataset.state = loadError ? "warning" : "";
+    status.dataset.state = loadError ? "warning" : "";
+    auditSummary.dataset.state = loadError || (!pending && filtered.length) ? "warning" : "";
     if (loadError) {
-      auditSummary.textContent = "读取失败";
+      auditSummary.textContent = "!";
       status.textContent = loadError + (visible.length ? " 下方保留上次读取的记录。" : "");
     } else if (pending) {
-      auditSummary.textContent = "读取中";
+      auditSummary.textContent = "";
       status.textContent = "正在读取宿主接口统计…";
     } else if (!visible.length) {
-      auditSummary.textContent = "暂无记录";
+      auditSummary.textContent = "0";
       status.textContent = scope.value === "all" ? "宿主暂未记录未实现接口。" : "宿主暂未记录弹幕相关的未实现接口。";
     } else {
-      auditSummary.textContent = `${filtered.length} 条记录`;
+      auditSummary.textContent = String(filtered.length);
       const range = filtered.length > maxRows ? `显示最近 ${maxRows} 条，共 ${filtered.length} 条。` : "";
       status.textContent = `${range}统计可能包含升级前的调用。复制时会隐藏查询参数和密钥。`;
     }
+    auditSummary.parentElement.setAttribute("aria-label", `接口缺口，${loadError ? "读取失败" : pending ? "读取中" : filtered.length + " 条记录"}`);
     const children = visible.map((row) => {
       const item = document.createElement("li");
       const method = document.createElement("b");
@@ -328,7 +323,7 @@
     if (!Array.isArray(entries)) return;
     recent = summarizeRecent(entries);
     stale = false;
-    find(".gaps-playback-empty").textContent = "暂无播放记录。开始播放影片后，可在这里查看弹幕请求状态。";
+    find(".gaps-playback-empty").textContent = "暂无播放记录";
     renderPlayback();
     copy.disabled = !visible.length && !recent.length;
   });

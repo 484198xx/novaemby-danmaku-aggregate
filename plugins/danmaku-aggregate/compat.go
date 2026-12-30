@@ -12,7 +12,6 @@ import (
 	"net/http"
 	"net/url"
 	"os"
-	"path"
 	"path/filepath"
 	"sort"
 	"strconv"
@@ -100,7 +99,6 @@ func compatFailure(status int, message string) *sdk.Response {
 func (p *plugin) compat(_ *sdk.Host, r *sdk.Request) *sdk.Response {
 	ctx, finish := p.beginTrace(r, "自定义弹幕 API")
 	request := *r
-	request.Context = ctx
 	config := p.settings()
 	var response *sdk.Response
 	switch {
@@ -112,6 +110,7 @@ func (p *plugin) compat(_ *sdk.Host, r *sdk.Request) *sdk.Response {
 		response = compatFailure(http.StatusNotFound, "此弹幕 API 地址不可用")
 	default:
 		trace(ctx, "compat.authorization.ok", "播放器接入密钥校验通过", "sourceCount", len(config.sources))
+		request.Context = withDiagnosticSources(ctx, config.sources)
 		response = p.handleCompat(config, &request)
 		if response.Status == http.StatusOK && request.Route != compatPrefix+"/comment/{episodeId}" &&
 			!strings.HasSuffix(request.Route, "/version") && p.compatIDs.flush() != nil {
@@ -322,45 +321,29 @@ func (p *plugin) compatIdentify(sources []source, r *sdk.Request) *sdk.Response 
 		trace(r.Context, "compat.input.invalid", "匹配请求的 JSON 无法解析", "operation", operation)
 		return compatFailure(http.StatusBadRequest, "匹配请求格式无效")
 	}
-	fileName := strings.ReplaceAll(input.FileName, "\\", "/")
-	if link, err := url.Parse(fileName); err == nil && link.Host != "" {
-		fileName = link.Path
-	}
-	fileName = compatText(path.Base(fileName))
-	if fileName == "" || fileName == "." || fileName == "/" {
+	fileName := mediaBase(input.FileName, true)
+	if fileName == "" {
 		trace(r.Context, "compat.input.invalid", "匹配请求缺少可用的文件名", "operation", operation)
 		return compatFailure(http.StatusBadRequest, "请输入媒体文件名 fileName")
 	}
-	trace(r.Context, "compat.input.ok", "已解析自动匹配请求", "operation", operation)
-	results, ok := queryCompatSources(r.Context, sources, operation, func(ctx context.Context, source source) (sourceEpisode, error) {
-		episode, matched, err := p.client.identify(ctx, source, fileName)
-		if !matched {
-			episode = sourceEpisode{}
-		}
-		return episode, err
-	}, func(episode sourceEpisode) int {
-		if episode.ID > 0 {
-			return 1
-		}
-		return 0
-	})
+	plan := playerMatchPlan(fileName)
+	trace(r.Context, "compat.input.ok", "已解析自动匹配请求", "operation", operation, "candidateCount", len(plan.Names))
+	match, i, ok := p.firstPlayerMatch(r.Context, sources, plan)
 	if !ok {
 		return compatFailure(http.StatusBadGateway, "弹幕源暂时无法匹配")
 	}
 	matches := make([]compatMatch, 0, 1)
-	for i, episode := range results {
-		if episode.ID <= 0 {
-			continue
-		}
-		animeTitle := firstText(episode.AnimeTitle, fileName)
+	if i >= 0 {
+		episode := match.episode
+		animeTitle := firstText(episode.AnimeTitle, match.name.FileName)
 		anime := p.compatAnime(sources[i], sourceAnime{ID: episode.AnimeID, Title: animeTitle})
-		mapped := p.compatEpisode(sources[i], episode, animeTitle, fileName)
+		mapped := p.compatEpisode(sources[i], episode, animeTitle, match.name.FileName)
 		matches = append(matches, compatMatch{
 			AnimeID: anime.ID, AnimeTitle: anime.Title, EpisodeID: mapped.ID, EpisodeTitle: mapped.Title,
 			Type: compatText(episode.Type), TypeDescription: compatText(episode.TypeDescription),
 		})
-		trace(r.Context, "compat.match.selected", "已选出匹配的弹幕分集", "sourceOrdinal", i+1)
-		break
+		trace(r.Context, "compat.match.selected", "已选出匹配的弹幕分集", "sourceOrdinal", i+1,
+			"attempts", match.attempts, "matchMethod", match.name.Via)
 	}
 	if len(matches) == 0 {
 		trace(r.Context, "compat.result.empty", "弹幕源没有匹配的分集", "operation", operation)
@@ -370,6 +353,69 @@ func (p *plugin) compatIdentify(sources []source, r *sdk.Request) *sdk.Response 
 		IsMatched bool          `json:"isMatched"`
 		Matches   []compatMatch `json:"matches"`
 	}{compatStatus: compatStatus{Success: true}, IsMatched: len(matches) > 0, Matches: matches})
+}
+
+// /match selects one result by source priority. Unlike search or comment
+// merging, once the first eligible source is known later answers are unused.
+func (p *plugin) firstPlayerMatch(ctx context.Context, sources []source, plan matchPlan) (matchResult, int, bool) {
+	if len(sources) == 0 {
+		trace(ctx, "compat.source.none", "插件尚未配置弹幕源", "operation", "match")
+		return matchResult{}, -1, true
+	}
+	ctx, cancel := context.WithTimeout(ctx, sourceHTTPTimeout)
+	defer cancel()
+	type outcome struct {
+		index int
+		match matchResult
+		start time.Time
+		err   error
+	}
+	begin := time.Now()
+	results := make(chan outcome, len(sources))
+	for i, s := range sources {
+		go func() {
+			start := time.Now()
+			match, err := p.client.identifyPlan(ctx, s, plan)
+			results <- outcome{i, match, start, err}
+		}()
+	}
+	finished := make([]bool, len(sources))
+	var best matchResult
+	index := len(sources)
+	ok := false
+	next := 0
+	for next < index {
+		select {
+		case r := <-results:
+			count := 0
+			if r.err == nil {
+				ok = true
+				if r.match.episode.ID > 0 {
+					count = 1
+					if r.index < index {
+						best, index = r.match, r.index
+					}
+				}
+			}
+			traceCompatSource(ctx, "match", r.index, count, r.start, r.err)
+			finished[r.index] = true
+			for next < index && finished[next] {
+				next++
+			}
+		case <-ctx.Done():
+			// Keep a completed match when a higher-priority source times out.
+			for i, done := range finished {
+				if !done {
+					traceCompatSource(ctx, "match", i, 0, begin, ctx.Err())
+				}
+			}
+			next = index
+		}
+	}
+	if index == len(sources) {
+		return matchResult{}, -1, ok
+	}
+	return best, index, true
 }
 
 func (p *plugin) compatComments(config settings, r *sdk.Request) *sdk.Response {
@@ -508,7 +554,7 @@ func compatErrorReason(err error) string {
 	switch message {
 	case "无法连接上游弹幕接口", "连接上游弹幕接口超时", "无法解析上游弹幕源域名", "上游弹幕源的 HTTPS 证书校验失败",
 		"无法读取上游弹幕响应",
-		"上游返回的 JSON 无法读取", "上游接口没有返回作品详情", "上游没有返回弹幕数据",
+		"上游返回的 JSON 无法读取", "上游接口没有返回作品详情", "上游没有返回弹幕数据", "上游没有返回可读取的匹配结果",
 		"上游返回的弹幕 JSON 无法读取", "上游没有返回可读取的弹幕列表",
 		"上游返回的弹幕 XML 无法读取", "弹幕接口地址无法解析", "无法创建上游弹幕请求":
 		return message

@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Mzxya/novaemby-plugins/sdk"
@@ -23,7 +24,7 @@ const (
 	compatPrefix      = "/api/danmu-source/{key}/api/v2"
 	sourceHTTPTimeout = 12 * time.Second
 	playbackWait      = 2 * time.Second
-	senPlayerWait     = 5 * time.Second
+	earlyRequestWait  = 5 * time.Second
 	maxCacheMinutes   = 30 * 24 * 60
 )
 
@@ -79,14 +80,17 @@ type plugin struct {
 	compatIDs      *compatIndex
 	sourceSettings *sourceSettingsStore
 	playback       playbackAccess
+	items          mediaItems
 	diagnostics    diagnosticLog
 	updates        pluginUpdates
+	aiRevision     atomic.Uint64
 	stopCache      context.CancelFunc
 }
 
 func main() {
 	app := &plugin{client: sourceClient{client: &http.Client{
-		Timeout: sourceHTTPTimeout,
+		// fetch applies an explicit deadline to each request, including redirects
+		// and the response body. A fixed Client.Timeout would cut short slow reads.
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			if len(via) >= 4 {
 				return errors.New("弹幕源重定向次数过多")
@@ -119,11 +123,19 @@ func (p *plugin) start(h *sdk.Host) error {
 		}
 	}
 	p.host = h
+	p.items.read = h.Item
 	p.sourceSettings = saved
 	configuration := p.settings()
 	p.client.limiter = newSourceLimiter(configuration.sources)
 	saved.onSave = p.client.limiter.configure
 	p.aggregator = newAggregatorWithCachePolicy(h.DataDir(), p.client, cacheEnabled, cacheTTL)
+	ai, aiErr := readTitleAI(h.Config())
+	if aiErr == nil {
+		p.aggregator.setTitleAI(ai)
+	} else {
+		// An invalid saved optional service must not disable normal playback.
+		trace(p.diagnostics.start(context.Background()), "ai.invalid", "AI 别名配置无效，已停用", "reason", aiErr.Error())
+	}
 	cleanupContext, stopCache := context.WithCancel(context.Background())
 	p.stopCache = stopCache
 	go p.aggregator.runCacheCleanup(cleanupContext)
@@ -140,16 +152,31 @@ func (p *plugin) configure(h *sdk.Host, config sdk.Config) error {
 	if err != nil {
 		return err
 	}
+	ai, err := readTitleAI(config)
+	if err != nil {
+		return err
+	}
+	previous := h.Config()
+	if err := validateAIKeyChange(previous, config); err != nil {
+		return err
+	}
 	if isSourceSettingsBridge(h) {
 		if err := p.sourceSettings.migrate(sourceSettingsValuesFromConfig(config)); err != nil {
 			return err
 		}
 	}
 	p.aggregator.setCachePolicy(cacheEnabled, cacheTTL)
+	p.aggregator.setTitleAI(ai)
+	if aiConfigChanged(previous, config) {
+		p.aiRevision.Add(1)
+	}
 	return nil
 }
 
 func (p *plugin) stop(h *sdk.Host) {
+	if p.aggregator != nil {
+		p.aggregator.setTitleAI(titleAISettings{})
+	}
 	if p.stopCache != nil {
 		p.stopCache()
 	}
@@ -211,8 +238,11 @@ func (p *plugin) mediaDanmaku(h *sdk.Host, r *sdk.Request) (response *sdk.Respon
 		return sdk.Status(http.StatusNotFound)
 	}
 	wait := playbackWait
-	if r.Route == rawRoute && requestPlayer(r) == "SenPlayer" {
-		wait = senPlayerWait
+	client := requestPlayer(r)
+	// CapyPlayer can ask for JSON several seconds before playback.started.
+	// This only changes the maximum wait. The user and item must still match.
+	if (r.Route == rawRoute && client == "SenPlayer") || (format == "emby-json" && client == "CapyPlayer") {
+		wait = earlyRequestWait
 		// Fit playback confirmation and upstream lookup within the host's 30s route timeout.
 		var cancel context.CancelFunc
 		requestContext, cancel = context.WithTimeout(requestContext, 29*time.Second)
@@ -236,9 +266,10 @@ func (p *plugin) mediaDanmaku(h *sdk.Host, r *sdk.Request) (response *sdk.Respon
 	}
 	ctx, cancel := context.WithTimeout(requestContext, 26*time.Second)
 	defer cancel()
-	itemCtx, cancelItem := context.WithTimeout(ctx, 3*time.Second)
-	item, err := h.Item(itemCtx, id)
-	cancelItem()
+	itemCtx, cancelItem := context.WithTimeout(ctx, itemReadTimeout)
+	defer cancelItem()
+	started := time.Now()
+	item, err := p.items.lookup(itemCtx, id)
 	switch {
 	case errors.Is(err, sdk.ErrNotFound):
 		trace(ctx, "media.item_missing", "NovaEmby 找不到对应媒体条目", "itemId", id)
@@ -247,51 +278,35 @@ func (p *plugin) mediaDanmaku(h *sdk.Host, r *sdk.Request) (response *sdk.Respon
 		trace(ctx, "media.item_error", "读取 NovaEmby 媒体条目失败", "itemId", id)
 		return sdk.JSON(http.StatusBadGateway, map[string]string{"error": "暂时无法读取媒体条目"})
 	}
-	title := firstText(item.Name, item.OriginalTitle, item.SeriesName)
-	if series := compatText(item.SeriesName); series != "" && series != title {
-		title = compatText(series + " · " + title)
-	}
-	fileName := matchFileName(item)
-	if fileName == "" {
-		trace(ctx, "media.metadata_missing", "缺少可用于电影或分集匹配的媒体资料", "mediaTitle", title, "seasonKnown", item.SeasonNumber != nil, "episodeKnown", item.EpisodeNumber != nil)
+	plan, reason := mediaMatchPlan(itemCtx, item, p.playback.hint(r.User.ID, id), p.items.lookup)
+	if len(plan.Names) == 0 {
+		trace(ctx, "media.metadata_missing", reason, "mediaTitle", firstText(mediaLabel(item.SeriesName), mediaLabel(item.Name)),
+			"seasonKnown", item.SeasonNumber != nil, "episodeKnown", item.EpisodeNumber != nil)
 		return mediaResponse(format, id, nil)
 	}
-	trace(ctx, "media.match", "读取到媒体资料，开始匹配弹幕", "mediaTitle", title, "sourceCount", len(config.sources))
-	comments, err := p.aggregator.resolve(ctx, config.sources, config.mode, fileName)
+	title := strings.TrimSuffix(plan.Names[0].FileName, ".mkv")
+	// A two-step player will immediately request /raw. Without a comment
+	// cache, fetching here would discard the entire first download. The raw
+	// endpoint repeats authorization and resolves the actual current result.
+	if format == "link" && !p.aggregator.cacheActive() {
+		trace(ctx, "media.link", "已返回弹幕链接，等播放器请求 XML 时再查询来源",
+			"mediaTitle", title, "titleSource", plan.Names[0].Via, "elapsedMs", time.Since(started).Milliseconds())
+		trace(ctx, "aggregate.cache.disabled", "弹幕缓存已关闭")
+		return mediaLink(id, true)
+	}
+	trace(ctx, "media.match", "已识别播放条目，开始匹配弹幕", "mediaTitle", title,
+		"titleSource", plan.Names[0].Via, "candidateCount", len(plan.Names), "sourceCount", len(config.sources),
+		"elapsedMs", time.Since(started).Milliseconds())
+	comments, err := p.aggregator.resolvePlan(withDiagnosticSources(ctx, config.sources), config.sources, config.mode, plan, -1, 0)
+	if errors.Is(err, context.Canceled) {
+		return sdk.Status(http.StatusRequestTimeout)
+	}
 	if err != nil {
 		trace(ctx, "media.resolve_error", "媒体弹幕匹配或读取失败，可查看本次请求的上游记录")
 		return sdk.JSON(http.StatusBadGateway, map[string]string{"error": "弹幕源暂时不可用"})
 	}
 	trace(ctx, "media.result", "媒体弹幕处理完成", "commentCount", len(comments))
 	return mediaResponse(format, id, comments)
-}
-
-func matchFileName(item *sdk.Item) string {
-	switch strings.ToLower(item.Type) {
-	case "movie":
-		title := strings.TrimSpace(item.Name)
-		if title == "" {
-			title = strings.TrimSpace(item.OriginalTitle)
-		}
-		if title == "" {
-			return ""
-		}
-		if item.Year > 0 {
-			title += fmt.Sprintf(" (%d)", item.Year)
-		}
-		return title + ".mkv"
-	case "episode":
-		title := strings.TrimSpace(item.SeriesName)
-		if title == "" || item.SeasonNumber == nil || item.EpisodeNumber == nil || *item.SeasonNumber < 0 || *item.EpisodeNumber < 0 {
-			return ""
-		}
-		if item.EpisodeNumberEnd != nil && *item.EpisodeNumberEnd > *item.EpisodeNumber {
-			return ""
-		}
-		return fmt.Sprintf("%s S%02dE%02d.mkv", title, *item.SeasonNumber, *item.EpisodeNumber)
-	default:
-		return ""
-	}
 }
 
 func renderXML(comments []comment) ([]byte, error) {
@@ -326,11 +341,17 @@ type playbackItem struct {
 	itemID string
 }
 
+type playbackHint struct {
+	expires time.Time
+	name    string
+	kind    string
+}
+
 // SDK v1 does not provide a user-scoped item lookup. A playback event confirms
 // that the authenticated viewer opened the media through NovaEmby.
 type playbackAccess struct {
 	mu      sync.Mutex
-	items   map[playbackItem]time.Time
+	items   map[playbackItem]playbackHint
 	changed chan struct{}
 }
 
@@ -340,6 +361,8 @@ func (a *playbackAccess) observe(_ *sdk.Host, event sdk.Event) {
 			UserID json.RawMessage `json:"UserID"`
 			ItemID json.RawMessage `json:"ItemID"`
 		} `json:"Session"`
+		Name string `json:"ItemName"`
+		Kind string `json:"ItemType"`
 	}
 	if event.Decode(&payload) != nil {
 		return
@@ -353,14 +376,15 @@ func (a *playbackAccess) observe(_ *sdk.Host, event sdk.Event) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if a.items == nil {
-		a.items = make(map[playbackItem]time.Time)
+		a.items = make(map[playbackItem]playbackHint)
 	}
 	key := playbackItem{userID: userID, itemID: itemID}
 	previous := a.items[key]
-	if previous.IsZero() && len(a.items) >= 4096 {
+	if previous.expires.IsZero() && len(a.items) >= 4096 {
 		oldest := key
 		oldestAt := now.Add(time.Hour)
-		for entry, expireAt := range a.items {
+		for entry, hint := range a.items {
+			expireAt := hint.expires
 			if !expireAt.After(now) {
 				delete(a.items, entry)
 			} else if expireAt.Before(oldestAt) {
@@ -371,11 +395,25 @@ func (a *playbackAccess) observe(_ *sdk.Host, event sdk.Event) {
 			delete(a.items, oldest)
 		}
 	}
-	a.items[key] = now.Add(time.Hour)
-	if !previous.After(now) && a.changed != nil {
+	hint := previous
+	if event.Name == "playback.started" || !previous.expires.After(now) || previous.name == "" {
+		hint = playbackHint{name: mediaLabel(payload.Name), kind: strings.ToLower(compatText(payload.Kind))}
+	}
+	hint.expires = now.Add(time.Hour)
+	a.items[key] = hint
+	if !previous.expires.After(now) && a.changed != nil {
 		close(a.changed)
 		a.changed = nil
 	}
+}
+
+func (a *playbackAccess) hint(userID, itemID string) playbackHint {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if hint := a.items[playbackItem{userID: userID, itemID: itemID}]; hint.expires.After(time.Now()) {
+		return hint
+	}
+	return playbackHint{}
 }
 
 func (a *playbackAccess) allows(ctx context.Context, user *sdk.User, itemID string, wait time.Duration) bool {
@@ -391,7 +429,7 @@ func (a *playbackAccess) allows(ctx context.Context, user *sdk.User, itemID stri
 	defer cancel()
 	for {
 		a.mu.Lock()
-		if a.items[key].After(time.Now()) {
+		if a.items[key].expires.After(time.Now()) {
 			a.mu.Unlock()
 			return true
 		}

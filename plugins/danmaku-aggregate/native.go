@@ -87,11 +87,7 @@ func nativeSourceList(format string, enabled bool) *sdk.Response {
 func mediaResponse(format, id string, comments []comment) *sdk.Response {
 	switch format {
 	case "link":
-		link := ""
-		if len(comments) > 0 {
-			link = "/api/danmu/" + url.PathEscape(id) + "/raw"
-		}
-		return privateMediaResponse(sdk.JSON(http.StatusOK, map[string]string{"url": link}))
+		return mediaLink(id, len(comments) > 0)
 	case "emby-json":
 		groups := make([]nativeGroup, 0, 1)
 		if len(comments) > 0 {
@@ -112,6 +108,14 @@ func mediaResponse(format, id string, comments []comment) *sdk.Response {
 		}
 		return privateMediaResponse(sdk.Bytes(http.StatusOK, "application/xml; charset=utf-8", data))
 	}
+}
+
+func mediaLink(id string, available bool) *sdk.Response {
+	link := ""
+	if available {
+		link = "/api/danmu/" + url.PathEscape(id) + "/raw"
+	}
+	return privateMediaResponse(sdk.JSON(http.StatusOK, map[string]string{"url": link}))
 }
 
 func nativeCommentParameters(comment comment) string {

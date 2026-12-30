@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -44,19 +45,101 @@ func TestAggregateCacheShortensExistingRetention(t *testing.T) {
 	}
 }
 
-func TestAggregateCacheEmptyTTLAndExpirySweep(t *testing.T) {
+func TestAggregateCacheSkipsEmptyAndIgnoresOldMisses(t *testing.T) {
+	a := newAggregator(t.TempDir(), sourceClient{})
+	key := strings.Repeat("c", 64)
+	path := filepath.Join(a.cacheDir, key+".json")
+	for _, empty := range [][]comment{nil, {}} {
+		if got := a.writeCache(key, empty, true); got != "empty" {
+			t.Fatalf("empty cache outcome = %q", got)
+		}
+		if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("unexpected empty cache file: %v", err)
+		}
+	}
+	if err := os.MkdirAll(a.cacheDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	old, err := json.Marshal(aggregateCacheEntry{ExpiresAt: time.Now().Add(15 * time.Minute), Comments: []comment{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, old, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, status := a.readCache(key); status != cacheMiss {
+		t.Fatalf("old empty result is still served: %v", status)
+	}
+	if got := a.writeCache(key, []comment{{Text: "recovered"}}, true); got != "stored" {
+		t.Fatalf("recovery write = %q", got)
+	}
+	if cached, status := a.readCache(key); status != cacheHit || len(cached) != 1 || cached[0].Text != "recovered" {
+		t.Fatalf("cache after recovery = %+v, %v", cached, status)
+	}
+}
+
+func TestCacheRecoversAfterNoMatchAndEmptyComments(t *testing.T) {
+	var matches, reads atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v2/match":
+			if matches.Add(1) == 1 {
+				fmt.Fprint(w, `{"isMatched":false,"matches":[]}`)
+				return
+			}
+			fmt.Fprint(w, `{"isMatched":true,"matches":[{"episodeId":1}]}`)
+		case "/api/v2/comment/1":
+			if reads.Add(1) == 1 {
+				fmt.Fprint(w, `{"comments":[]}`)
+				return
+			}
+			fmt.Fprint(w, `{"comments":[{"p":"1,1,1","m":"back"}]}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	a := newAggregator(t.TempDir(), sourceClient{client: srv.Client()})
+	sources := []source{{URL: srv.URL}}
+	var log diagnosticLog
+	for i, count := range []int{0, 0, 1, 1} {
+		comments, err := a.resolve(log.start(t.Context()), sources, "merge", "episode")
+		if err != nil || len(comments) != count {
+			t.Fatalf("request %d: %v, %v", i, comments, err)
+		}
+	}
+	if matches.Load() != 3 || reads.Load() != 2 {
+		t.Fatalf("matches = %d reads = %d, want 3, 2", matches.Load(), reads.Load())
+	}
+	var skipped, writes, hits int
+	for _, row := range log.snapshot() {
+		switch row.Event {
+		case "aggregate.cache.skipped":
+			skipped++
+		case "aggregate.cache.write":
+			writes++
+		case "aggregate.cache.hit":
+			hits++
+		}
+	}
+	if skipped != 2 || writes != 1 || hits != 1 {
+		t.Fatalf("cache skips = %d writes = %d hits = %d", skipped, writes, hits)
+	}
+}
+
+func TestAggregateCachePartialTTLAndExpirySweep(t *testing.T) {
 	a := newAggregator(t.TempDir(), sourceClient{})
 	key := strings.Repeat("c", 64)
 	for _, tt := range []struct {
 		configured time.Duration
-		emptyTTL   time.Duration
+		partialTTL time.Duration
 	}{
-		{time.Hour, aggregateEmptyCacheTTL},
+		{time.Hour, aggregatePartialCacheTTL},
 		{3 * time.Minute, 3 * time.Minute},
 	} {
 		a.setCachePolicy(true, tt.configured)
 		started := time.Now()
-		if got := a.writeCache(key, []comment{}, true); got != "stored" {
+		if got := a.writeCache(key, []comment{{Text: "partial"}}, false); got != "stored" {
 			t.Fatalf("writeCache = %q", got)
 		}
 		path := filepath.Join(a.cacheDir, key+".json")
@@ -68,8 +151,8 @@ func TestAggregateCacheEmptyTTLAndExpirySweep(t *testing.T) {
 		if err := json.Unmarshal(data, &entry); err != nil {
 			t.Fatal(err)
 		}
-		if expiry := entry.ExpiresAt.Add(-tt.emptyTTL); expiry.Before(started) || expiry.After(time.Now()) {
-			t.Fatalf("cache empty expiry = %v, want retention of %v", entry.ExpiresAt, tt.emptyTTL)
+		if expiry := entry.ExpiresAt.Add(-tt.partialTTL); expiry.Before(started) || expiry.After(time.Now()) {
+			t.Fatalf("cache partial expiry = %v, want retention of %v", entry.ExpiresAt, tt.partialTTL)
 		}
 
 		entry.ExpiresAt = started.Add(-time.Second)
@@ -84,7 +167,7 @@ func TestAggregateCacheEmptyTTLAndExpirySweep(t *testing.T) {
 		a.pruneCache(true)
 		a.cacheMu.Unlock()
 		if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
-			t.Fatalf("sweep should remove empty result with expired timestamp and recent mtime, got %v", err)
+			t.Fatalf("sweep should remove partial result with expired timestamp and recent mtime, got %v", err)
 		}
 	}
 }
@@ -125,7 +208,7 @@ func TestAggregateCacheDisabledUsesUpstreamAndPreservesExistingFile(t *testing.T
 	defer server.Close()
 	a := newAggregator(t.TempDir(), sourceClient{client: server.Client()})
 	sources := []source{{URL: server.URL}}
-	key := aggregateCacheKey(sources, "merge", "episode", -1, 0)
+	key := aggregateCacheKey(sources, "merge", singleMatch("episode"), -1, 0)
 	if got := a.writeCache(key, []comment{{Text: "stored"}}, true); got != "stored" {
 		t.Fatalf("writeCache = %q", got)
 	}
@@ -191,7 +274,7 @@ func TestAggregateCacheDisablingDuringRequestStopsWrite(t *testing.T) {
 		t.Fatal(err)
 	}
 	a.setCachePolicy(true, aggregateCacheTTL)
-	key := aggregateCacheKey(sources, "merge", "episode", -1, 0)
+	key := aggregateCacheKey(sources, "merge", singleMatch("episode"), -1, 0)
 	if _, outcome := a.readCache(key); outcome != cacheMiss {
 		t.Fatalf("in-flight query wrote cache after disabled, got %v", outcome)
 	}

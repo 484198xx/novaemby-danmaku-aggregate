@@ -1,7 +1,7 @@
 {
   "id": "danmaku-aggregate",
   "name": "弹幕聚合",
-  "version": "0.1.25",
+  "version": "0.1.33",
   "protocol": 1,
   "minServerVersion": "0.17.48",
   "description": "在「弹幕播放诊断」管理弹幕来源，为兼容播放器提供弹幕。由 0.1.4 或更早版本升级时，请先安装并启动 0.1.5 过渡版以保留来源。",
@@ -12,6 +12,34 @@
   },
   "events": ["playback.started", "playback.paused", "playback.progress"],
   "config": [
+    {
+      "key": "aiTitleEnabled",
+      "type": "bool",
+      "label": "找不到作品时用 AI 查别名",
+      "description": "默认关闭。找不到作品、多个候选无法区分或目录缺少指定期数时，可用 AI 查别名。仅发送整理后的片名、类型和已知电影年份。每次聚合最多问一次，服务商可能收费。模型不能选集或修改媒体库。",
+      "default": false
+    },
+    {
+      "key": "aiBaseURL",
+      "type": "string",
+      "label": "AI 接口地址",
+      "description": "填写兼容 OpenAI 的接口根地址，例如 http://ollama:11434/v1，或完整的 /chat/completions 地址。外网请用 HTTPS，密钥单独填写。",
+      "maxLength": 512
+    },
+    {
+      "key": "aiModel",
+      "type": "string",
+      "label": "AI 模型名称",
+      "description": "按服务商或自建服务提供的模型 ID 填写。",
+      "maxLength": 128
+    },
+    {
+      "key": "aiApiKey",
+      "type": "secret",
+      "label": "AI 接口密钥（选填）",
+      "description": "仅用于 AI 请求。无需认证的自建服务可留空，勿填写弹幕源密钥。",
+      "maxLength": 512
+    },
     {
       "key": "accessKey",
       "type": "secret",
@@ -49,6 +77,10 @@
     {"method": "GET", "path": "/danmaku-aggregate/", "auth": "admin"},
     {"method": "GET", "path": "/danmaku-aggregate/diagnostics.css", "auth": "admin"},
     {"method": "GET", "path": "/danmaku-aggregate/diagnostics.js", "auth": "admin"},
+    {"method": "GET", "path": "/danmaku-aggregate/ai.js", "auth": "admin"},
+    {"method": "GET", "path": "/danmaku-aggregate/ai.css", "auth": "admin"},
+    {"method": "GET", "path": "/danmaku-aggregate/ai-settings", "auth": "admin"},
+    {"method": "POST", "path": "/danmaku-aggregate/ai-test", "auth": "admin"},
     {"method": "GET", "path": "/danmaku-aggregate/sources.css", "auth": "admin"},
     {"method": "GET", "path": "/danmaku-aggregate/sources.js", "auth": "admin"},
     {"method": "GET", "path": "/danmaku-aggregate/gaps.css", "auth": "admin"},

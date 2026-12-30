@@ -13,7 +13,6 @@ import (
 
 const (
 	aggregateCacheTTL        = 12 * time.Hour
-	aggregateEmptyCacheTTL   = 15 * time.Minute
 	aggregatePartialCacheTTL = 15 * time.Minute
 	aggregateCacheSweep      = time.Minute
 	aggregateCacheEntries    = 256
@@ -33,6 +32,12 @@ const (
 type aggregateCacheEntry struct {
 	ExpiresAt time.Time `json:"expiresAt"`
 	Comments  []comment `json:"comments"`
+}
+
+func (a *aggregator) cacheActive() bool {
+	a.cacheMu.RLock()
+	defer a.cacheMu.RUnlock()
+	return a.cacheEnabled && a.cacheDir != ""
 }
 
 func (a *aggregator) setCachePolicy(enabled bool, ttl time.Duration) {
@@ -91,7 +96,8 @@ func (a *aggregator) readCache(key string) ([]comment, cacheLookup) {
 		return nil, cacheMiss
 	}
 	var entry aggregateCacheEntry
-	if json.Unmarshal(data, &entry) != nil || !time.Now().Before(entry.ExpiresAt) || entry.Comments == nil || len(entry.Comments) > aggregateCommentLimit {
+	// Ignore older versions' cached misses so a recovered source can be read immediately.
+	if json.Unmarshal(data, &entry) != nil || !time.Now().Before(entry.ExpiresAt) || len(entry.Comments) == 0 || len(entry.Comments) > aggregateCommentLimit {
 		return nil, cacheMiss
 	}
 	return entry.Comments, cacheHit
@@ -105,8 +111,9 @@ func (a *aggregator) writeCache(key string, comments []comment, complete bool) s
 	}
 	ttl := a.cacheTTL
 	if len(comments) == 0 {
-		ttl = min(ttl, aggregateEmptyCacheTTL)
-	} else if !complete {
+		return "empty"
+	}
+	if !complete {
 		ttl = min(ttl, aggregatePartialCacheTTL)
 	}
 	data, err := json.Marshal(aggregateCacheEntry{
@@ -141,7 +148,7 @@ func (a *aggregator) writeCache(key string, comments []comment, complete bool) s
 }
 
 // pruneCache requires cacheMu to be held for writing. The periodic sweep also checks
-// file contents for entries with shorter explicit expirations, such as empty results.
+// file contents for entries with shorter explicit expirations, such as partial results.
 func (a *aggregator) pruneCache(checkExpiry bool) {
 	if a.cacheDir == "" {
 		return

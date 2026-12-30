@@ -6,6 +6,7 @@ import (
 	"embed"
 	"encoding/json"
 	"html/template"
+	"maps"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -29,11 +30,12 @@ var diagnosticAssets embed.FS
 var diagnosticPage = template.Must(template.ParseFS(diagnosticAssets, "ui/index.html"))
 
 type diagnosticEntry struct {
-	At        time.Time      `json:"at"`
-	RequestID string         `json:"requestId"`
-	Event     string         `json:"event"`
-	Message   string         `json:"message"`
-	Fields    map[string]any `json:"fields,omitempty"`
+	At           time.Time      `json:"at"`
+	RequestID    string         `json:"requestId"`
+	Event        string         `json:"event"`
+	Message      string         `json:"message"`
+	Fields       map[string]any `json:"fields,omitempty"`
+	titleChecked bool
 }
 
 type diagnosticLog struct {
@@ -50,11 +52,40 @@ type diagnosticRequest struct {
 	log    *diagnosticLog
 	id     string
 	fields []any
+	labels []string
 }
 
 func (log *diagnosticLog) start(ctx context.Context, fields ...any) context.Context {
 	id := strconv.FormatUint(log.sequence.Add(1), 10)
 	return context.WithValue(ctx, diagnosticContextKey{}, diagnosticRequest{log: log, id: id, fields: fields})
+}
+
+// Bind names to the order used by this request, not the current order in
+// the editor. Only carry explicit display labels, never a fallback host.
+func diagnosticSourceLabels(sources []source) []string {
+	labels := make([]string, len(sources))
+	for i, upstream := range sources {
+		name := strings.TrimSpace(upstream.Name)
+		if name == "" || utf8.RuneCountInString(name) > 48 || strings.ContainsAny(name, "/\\?#@=:%\r\n") {
+			continue
+		}
+		u, err := url.Parse(upstream.URL)
+		if err != nil || u.Host == "" || strings.EqualFold(name, u.Host) || strings.EqualFold(name, u.Hostname()) ||
+			strings.Contains(u.Path, name) || strings.Contains(u.RawQuery, name) {
+			continue
+		}
+		labels[i] = name
+	}
+	return labels
+}
+
+func withDiagnosticSources(ctx context.Context, sources []source) context.Context {
+	request, ok := ctx.Value(diagnosticContextKey{}).(diagnosticRequest)
+	if !ok || request.log == nil || len(sources) == 0 {
+		return ctx
+	}
+	request.labels = diagnosticSourceLabels(sources)
+	return context.WithValue(ctx, diagnosticContextKey{}, request)
 }
 
 func (log *diagnosticLog) snapshot() []diagnosticEntry {
@@ -89,6 +120,11 @@ func trace(ctx context.Context, event, message string, fields ...any) {
 				}
 			}
 		}
+		if ordinal, ok := row.Fields["sourceOrdinal"].(int); ok && ordinal > 0 && ordinal <= len(request.labels) {
+			if label := request.labels[ordinal-1]; label != "" {
+				row.Fields["sourceLabel"] = label
+			}
+		}
 	}
 	log := request.log
 	log.mu.Lock()
@@ -116,6 +152,10 @@ func (p *plugin) beginTrace(r *sdk.Request, entry string) (context.Context, func
 	ctx := p.diagnostics.start(r.Context, fields...)
 	trace(ctx, "request.start", "收到播放器弹幕请求")
 	return ctx, func(response *sdk.Response) {
+		if r.Context.Err() == context.Canceled {
+			trace(ctx, "request.canceled", "宿主已取消本次弹幕请求", "elapsedMs", time.Since(start).Milliseconds())
+			return
+		}
 		if response != nil {
 			trace(ctx, "request.end", "已向播放器返回响应", "status", response.Status, "elapsedMs", time.Since(start).Milliseconds(), "bytes", len(response.Body))
 		}
@@ -132,7 +172,7 @@ func requestPlayer(r *sdk.Request) string {
 
 func knownPlayer(value string) string {
 	value = strings.ToLower(value)
-	for _, client := range []string{"Hills", "SenPlayer", "Yamby", "Switchfin", "Infuse", "VidHub", "WWPlayer", "Rex"} {
+	for _, client := range []string{"Hills", "SenPlayer", "CapyPlayer", "Yamby", "Switchfin", "Infuse", "VidHub", "WWPlayer", "Rex"} {
 		if strings.Contains(value, strings.ToLower(client)) {
 			return client
 		}
@@ -166,7 +206,7 @@ func (p *plugin) observe(h *sdk.Host, event sdk.Event) {
 		session := playback.Session
 		fields := []any{
 			"client", firstText(knownPlayer(session.Client), session.Client),
-			"itemId", stringID(session.ItemID), "mediaTitle", compatText(playback.ItemName),
+			"itemId", stringID(session.ItemID), "mediaTitle", mediaLabel(playback.ItemName),
 		}
 		fields = appendDiagnosticUser(fields, stringID(session.UserID), session.UserName, session.DeviceName)
 		ctx := p.diagnostics.start(context.Background())
@@ -177,6 +217,7 @@ func (p *plugin) observe(h *sdk.Host, event sdk.Event) {
 func (p *plugin) addDiagnosticRoutes(routes map[string]sdk.HandlerFunc) {
 	for name, contentType := range map[string]string{
 		"": "text/html; charset=utf-8", "diagnostics.css": "text/css; charset=utf-8", "diagnostics.js": "text/javascript; charset=utf-8",
+		"ai.css": "text/css; charset=utf-8", "ai.js": "text/javascript; charset=utf-8",
 		"sources.css": "text/css; charset=utf-8", "sources.js": "text/javascript; charset=utf-8",
 		"gaps.css": "text/css; charset=utf-8", "gaps.js": "text/javascript; charset=utf-8",
 	} {
@@ -207,6 +248,8 @@ func (p *plugin) addDiagnosticRoutes(routes map[string]sdk.HandlerFunc) {
 	routes["POST "+diagnosticPath+"probe"] = diagnosticAdmin(p.diagnosticProbe)
 	routes["GET "+diagnosticPath+"source-settings"] = diagnosticAdmin(p.getSourceSettings)
 	routes["PUT "+diagnosticPath+"source-settings"] = diagnosticAdmin(p.putSourceSettings)
+	routes["GET "+diagnosticPath+"ai-settings"] = diagnosticAdmin(p.getAISettings)
+	routes["POST "+diagnosticPath+"ai-test"] = diagnosticAdmin(p.testAI)
 }
 
 func diagnosticAdmin(handler sdk.HandlerFunc) sdk.HandlerFunc {
@@ -228,22 +271,94 @@ func diagnosticAdmin(handler sdk.HandlerFunc) sdk.HandlerFunc {
 	}
 }
 
-func (p *plugin) diagnosticSnapshot(_ *sdk.Host, _ *sdk.Request) *sdk.Response {
-	configuration := p.settings()
-	labels := make([]string, len(configuration.sources))
-	for index, upstream := range configuration.sources {
-		address, err := url.Parse(upstream.URL)
-		if err == nil && upstream.Name != address.Host && utf8.RuneCountInString(upstream.Name) <= 48 && !strings.ContainsAny(upstream.Name, "/\\?#@\r\n") {
-			labels[index] = upstream.Name
+// A player can report a start without making a danmaku request. Resolve only
+// when the administrator is viewing logs, never on the event processing loop.
+// Reuse media requests, including those arriving before the start event.
+func (log *diagnosticLog) fillPlaybackTitles(ctx context.Context, lookup itemLookup) {
+	type label struct{ title, via string }
+	known := make(map[string]label)
+	pending := make(map[string]bool)
+	log.mu.Lock()
+	for i := 0; i < log.count; i++ {
+		row := &log.rows[(log.next-log.count+i+diagnosticLimit)%diagnosticLimit]
+		if row.Event != "media.match" && row.Event != "media.link" && row.Event != "playback.started" && row.Event != "media.metadata_missing" {
+			continue
+		}
+		id, _ := row.Fields["itemId"].(string)
+		if id == "" {
+			continue
+		}
+		via, _ := row.Fields["titleSource"].(string)
+		title, _ := row.Fields["mediaTitle"].(string)
+		if row.Event == "media.metadata_missing" {
+			known[id] = label{}
+		} else if via != "" && title != "" && via != "开播片名" {
+			known[id] = label{title, via}
 		}
 	}
+	for i := 0; i < log.count; i++ {
+		row := &log.rows[(log.next-1-i+diagnosticLimit)%diagnosticLimit]
+		if row.Event != "playback.started" || row.titleChecked {
+			continue
+		}
+		id, _ := row.Fields["itemId"].(string)
+		if _, checked := known[id]; id == "" || checked || !pending[id] && len(pending) >= 4 {
+			continue
+		}
+		row.titleChecked = true
+		pending[id] = true
+	}
+	log.mu.Unlock()
+
+	ctx, cancel := context.WithTimeout(ctx, 400*time.Millisecond)
+	defer cancel()
+	for id := range pending {
+		if ctx.Err() != nil {
+			break
+		}
+		item, err := lookup(ctx, id)
+		if err != nil || item == nil || item.ID != "" && item.ID != id {
+			continue
+		}
+		plan, _ := mediaMatchPlan(ctx, item, playbackHint{}, lookup)
+		if len(plan.Names) > 0 {
+			name := plan.Names[0]
+			known[id] = label{strings.TrimSuffix(name.FileName, ".mkv"), name.Via}
+		}
+	}
+	log.mu.Lock()
+	defer log.mu.Unlock()
+	for i := range log.rows {
+		row := &log.rows[i]
+		if row.Event != "playback.started" {
+			continue
+		}
+		id, _ := row.Fields["itemId"].(string)
+		if name := known[id]; name.title != "" && (row.Fields["mediaTitle"] != name.title || row.Fields["titleSource"] != name.via) {
+			// Earlier snapshots can still be encoding the old map.
+			row.Fields = maps.Clone(row.Fields)
+			row.Fields["mediaTitle"], row.Fields["titleSource"] = name.title, name.via
+			row.titleChecked = true
+		}
+	}
+}
+
+func (p *plugin) diagnosticSnapshot(h *sdk.Host, r *sdk.Request) *sdk.Response {
+	if h != nil && p.items.read != nil {
+		p.diagnostics.fillPlaybackTitles(r.Context, p.items.lookup)
+	}
+	configuration := p.settings()
+	labels := diagnosticSourceLabels(configuration.sources)
 	return sdk.JSON(http.StatusOK, struct {
-		Entries    []diagnosticEntry `json:"entries"`
-		Sources    int               `json:"sourceCount"`
-		Labels     []string          `json:"sourceLabels"`
-		APIEnabled bool              `json:"apiEnabled"`
-		Mode       string            `json:"mode"`
-	}{p.diagnostics.snapshot(), len(configuration.sources), labels, configuration.accessKey != "", configuration.mode})
+		Entries        []diagnosticEntry `json:"entries"`
+		Sources        int               `json:"sourceCount"`
+		Labels         []string          `json:"sourceLabels"`
+		APIEnabled     bool              `json:"apiEnabled"`
+		AITitleEnabled bool              `json:"aiTitleEnabled"`
+		AIRevision     uint64            `json:"aiRevision"`
+		Mode           string            `json:"mode"`
+	}{p.diagnostics.snapshot(), len(configuration.sources), labels, configuration.accessKey != "",
+		p.aggregator != nil && p.aggregator.assistant.Load() != nil, p.aiRevision.Load(), configuration.mode})
 }
 
 func (p *plugin) diagnosticProbe(_ *sdk.Host, r *sdk.Request) *sdk.Response {
@@ -262,32 +377,49 @@ func (p *plugin) diagnosticProbe(_ *sdk.Host, r *sdk.Request) *sdk.Response {
 	if fileName == "" || utf8.RuneCountInString(fileName) > 180 || strings.ContainsAny(fileName, "/\\\r\n\x00") {
 		return probeError(http.StatusBadRequest, "请填写片名或带季集的文件名")
 	}
-	ctx, cancel := context.WithTimeout(p.diagnostics.start(r.Context), 2*sourceHTTPTimeout+2*time.Second)
+	ctx, cancel := context.WithTimeout(p.diagnostics.start(r.Context), aggregateTimeout)
 	defer cancel()
+	ctx = withDiagnosticSources(ctx, config.sources)
 	requestID := ctx.Value(diagnosticContextKey{}).(diagnosticRequest).id
 	upstream := config.sources[input.SourceOrdinal-1]
 	start := time.Now()
-	trace(ctx, "probe.start", "单独测试一个弹幕源，直接查询上游", "sourceOrdinal", input.SourceOrdinal, "timeoutMs", sourceHTTPTimeout.Milliseconds())
-	id, found, err := p.client.match(ctx, upstream, fileName)
+	trace(ctx, "probe.start", "单独测试一个弹幕源，直接查询上游", "sourceOrdinal", input.SourceOrdinal, "budgetMs", aggregateTimeout.Milliseconds())
+	client := p.client
+	release, err := client.limiter.acquire(ctx, upstream.URL)
 	if err != nil {
-		return finishProbe(ctx, requestID, input.SourceOrdinal, "error", "匹配失败。"+err.Error(), 0, start)
+		return finishProbe(ctx, requestID, input.SourceOrdinal, "error", err.Error(), 0, start, "failure", sourceFailure(err))
+	}
+	defer release()
+	client.limiter = nil
+	matchStart := time.Now()
+	remaining := remainingAggregateBudget(ctx)
+	matchCtx, cancelMatch := context.WithTimeout(ctx, min(sourceHTTPTimeout, remaining-remaining/4))
+	id, found, err := client.match(matchCtx, upstream, fileName)
+	cancelMatch()
+	matchFields := []any{"queueMs", matchStart.Sub(start).Milliseconds(), "matchMs", time.Since(matchStart).Milliseconds()}
+	if err != nil {
+		return finishProbe(ctx, requestID, input.SourceOrdinal, "error", "匹配失败。"+err.Error(), 0, start, append(matchFields, "failure", sourceFailure(err))...)
 	}
 	if !found {
-		return finishProbe(ctx, requestID, input.SourceOrdinal, "unmatched", "该源没有匹配到作品或分集。", 0, start)
+		return finishProbe(ctx, requestID, input.SourceOrdinal, "unmatched", "该源没有匹配到作品或分集。", 0, start, matchFields...)
 	}
-	trace(ctx, "probe.matched", "源已匹配到分集，正在读取弹幕", "sourceOrdinal", input.SourceOrdinal, "elapsedMs", time.Since(start).Milliseconds())
-	comments, err := p.client.comments(ctx, upstream, id, input.SourceOrdinal)
+	read := client.commentRead(ctx, true)
+	trace(ctx, "probe.matched", "源已匹配到分集，正在读取弹幕", append(matchFields,
+		"sourceOrdinal", input.SourceOrdinal, "budgetMs", read.budget.Milliseconds())...)
+	readStart := time.Now()
+	comments, err := client.readComments(ctx, upstream, id, input.SourceOrdinal, read)
+	read.fields = append(read.fields, "readMs", time.Since(readStart).Milliseconds())
 	if err != nil {
-		return finishProbe(ctx, requestID, input.SourceOrdinal, "error", "弹幕读取失败。"+err.Error(), 0, start)
+		return finishProbe(ctx, requestID, input.SourceOrdinal, "error", "弹幕读取失败。"+err.Error(), 0, start, append(read.fields, "failure", sourceFailure(err))...)
 	}
 	if len(comments) == 0 {
-		return finishProbe(ctx, requestID, input.SourceOrdinal, "empty", "已匹配分集，但源返回了 0 条可用弹幕。", 0, start)
+		return finishProbe(ctx, requestID, input.SourceOrdinal, "empty", "已匹配分集，但源返回了 0 条可用弹幕。", 0, start, read.fields...)
 	}
-	return finishProbe(ctx, requestID, input.SourceOrdinal, "ok", "匹配成功并收到弹幕。", len(comments), start)
+	return finishProbe(ctx, requestID, input.SourceOrdinal, "ok", "匹配成功并收到弹幕。", len(comments), start, read.fields...)
 }
 
-func finishProbe(ctx context.Context, id string, ordinal int, outcome, message string, count int, start time.Time) *sdk.Response {
-	trace(ctx, "probe."+outcome, message, "sourceOrdinal", ordinal, "commentCount", count, "elapsedMs", time.Since(start).Milliseconds())
+func finishProbe(ctx context.Context, id string, ordinal int, outcome, message string, count int, start time.Time, fields ...any) *sdk.Response {
+	trace(ctx, "probe."+outcome, message, append(fields, "sourceOrdinal", ordinal, "commentCount", count, "elapsedMs", time.Since(start).Milliseconds())...)
 	return sdk.JSON(http.StatusOK, struct {
 		RequestID    string `json:"requestId"`
 		Outcome      string `json:"outcome"`

@@ -17,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 	"sync/atomic"
+	"time"
 )
 
 const (
@@ -118,10 +119,11 @@ func (e upstreamTimeout) Error() string {
 
 func (e upstreamTimeout) Unwrap() error { return context.DeadlineExceeded }
 
-func traceUpstream(ctx context.Context) (context.Context, *atomic.Uint32) {
+func traceUpstream(ctx context.Context, started time.Time, sent *atomic.Int64) (context.Context, *atomic.Uint32) {
 	phase := new(atomic.Uint32)
 	trace := &httptrace.ClientTrace{
 		GetConn: func(string) {
+			sent.Store(-1)
 			phase.Store(uint32(upstreamConnecting))
 		},
 		DNSStart: func(httptrace.DNSStartInfo) {
@@ -149,6 +151,7 @@ func traceUpstream(ctx context.Context) (context.Context, *atomic.Uint32) {
 		},
 		WroteRequest: func(info httptrace.WroteRequestInfo) {
 			if info.Err == nil {
+				sent.Store(int64(time.Since(started)))
 				phase.CompareAndSwap(uint32(upstreamSending), uint32(upstreamHeaders))
 			}
 		},
@@ -179,6 +182,22 @@ type sourceSeason struct {
 	EpisodeCount int    `json:"episodeCount"`
 }
 
+// Some compatible sources use numeric season IDs. They are opaque keys
+// into this title's seasons table, never the season ordinal itself.
+func (s *sourceSeason) UnmarshalJSON(data []byte) error {
+	type plain sourceSeason
+	var value struct {
+		plain
+		ID upstreamText `json:"id"`
+	}
+	if err := json.Unmarshal(data, &value); err != nil {
+		return err
+	}
+	*s = sourceSeason(value.plain)
+	s.ID = string(value.ID)
+	return nil
+}
+
 type sourceEpisode struct {
 	ID              int64
 	AnimeID         int64
@@ -189,6 +208,15 @@ type sourceEpisode struct {
 	SeasonID        string
 	Number          string
 	AirDate         string
+	StartDate       string
+	SeasonNumber    string
+	SeriesSeason    string
+	SeasonName      string
+	Year            string
+	Aliases         []string
+	Suggested       bool
+	confirmed       bool   // explicit positive /match, required for an AI-proposed alias
+	basis           string // Local verification summary only, never taken from a source.
 }
 
 type comment struct {
@@ -198,12 +226,59 @@ type comment struct {
 	Text  string
 }
 
+// Compatible servers return some counters as either a string or a number.
+type upstreamText string
+
+func (v *upstreamText) UnmarshalJSON(data []byte) error {
+	var text string
+	if len(data) > 0 && data[0] == '"' {
+		if err := json.Unmarshal(data, &text); err != nil {
+			return err
+		}
+	} else {
+		var number json.Number
+		if err := json.Unmarshal(data, &number); err != nil {
+			return err
+		}
+		text = number.String()
+	}
+	*v = upstreamText(text)
+	return nil
+}
+
 type upstreamEpisode struct {
-	ID       json.Number `json:"episodeId"`
-	Title    string      `json:"episodeTitle"`
-	SeasonID string      `json:"seasonId"`
-	Number   string      `json:"episodeNumber"`
-	AirDate  string      `json:"airDate"`
+	ID           json.Number  `json:"episodeId"`
+	Title        string       `json:"episodeTitle"`
+	SeasonID     upstreamText `json:"seasonId"`
+	SeasonNumber upstreamText `json:"seasonNumber"`
+	Number       upstreamText `json:"episodeNumber"`
+	AirDate      string       `json:"airDate"`
+}
+
+// Optional aliases vary by implementation. Use only short, plain string
+// values; unsupported alias formats must not break an otherwise valid reply.
+type upstreamAliases []string
+
+func (a *upstreamAliases) UnmarshalJSON(data []byte) error {
+	var labels []string
+	if len(data) > 0 && data[0] == '"' {
+		var s string
+		if err := json.Unmarshal(data, &s); err != nil {
+			return err
+		}
+		labels = strings.Split(s, " / ")
+	} else if json.Unmarshal(data, &labels) != nil {
+		return nil
+	}
+	for _, label := range labels {
+		if len(*a) >= 8 {
+			break
+		}
+		if label = mediaLabel(label); label != "" {
+			*a = append(*a, label)
+		}
+	}
+	return nil
 }
 
 type upstreamAnime struct {
@@ -213,6 +288,9 @@ type upstreamAnime struct {
 	TypeDescription string            `json:"typeDescription"`
 	ImageURL        string            `json:"imageUrl"`
 	StartDate       string            `json:"startDate"`
+	Year            upstreamText      `json:"year"`
+	SeasonNumber    upstreamText      `json:"seasonNumber"`
+	Aliases         upstreamAliases   `json:"aliases"`
 	EpisodeCount    int               `json:"episodeCount"`
 	Rating          float64           `json:"rating"`
 	IsFavorited     bool              `json:"isFavorited"`
@@ -236,6 +314,16 @@ func (a upstreamAnime) episodes() []sourceEpisode {
 	if len(items) == 0 {
 		items = a.EpisodeList
 	}
+	seasonNames := make(map[string]string, len(a.Seasons))
+	for _, s := range a.Seasons {
+		if s.ID != "" {
+			if old, ok := seasonNames[s.ID]; ok && old != s.Name {
+				seasonNames[s.ID] = ""
+			} else {
+				seasonNames[s.ID] = s.Name
+			}
+		}
+	}
 	var episodes []sourceEpisode
 	for _, item := range items {
 		id, _ := item.ID.Int64()
@@ -243,7 +331,9 @@ func (a upstreamAnime) episodes() []sourceEpisode {
 			episodes = append(episodes, sourceEpisode{
 				ID: id, AnimeID: anime.ID, AnimeTitle: anime.Title,
 				Title: item.Title, Type: anime.Type, TypeDescription: anime.TypeDescription,
-				SeasonID: item.SeasonID, Number: item.Number, AirDate: item.AirDate,
+				SeasonID: string(item.SeasonID), Number: string(item.Number), AirDate: item.AirDate, StartDate: anime.StartDate,
+				SeasonNumber: string(item.SeasonNumber), SeriesSeason: string(a.SeasonNumber),
+				SeasonName: seasonNames[string(item.SeasonID)], Year: string(a.Year), Aliases: a.Aliases,
 			})
 		}
 	}
@@ -255,9 +345,15 @@ type upstreamResult struct {
 	ErrorCode int   `json:"errorCode"`
 }
 
+type upstreamCode int
+
+func (code upstreamCode) Error() string {
+	return fmt.Sprintf("上游接口返回失败（代码 %d）", code)
+}
+
 func (r upstreamResult) check() error {
-	if r.Success != nil && !*r.Success {
-		return fmt.Errorf("上游接口返回失败（代码 %d）", r.ErrorCode)
+	if r.ErrorCode != 0 || r.Success != nil && !*r.Success {
+		return upstreamCode(r.ErrorCode)
 	}
 	return nil
 }
@@ -268,6 +364,16 @@ func (c sourceClient) match(ctx context.Context, s source, fileName string) (int
 }
 
 func (c sourceClient) identify(ctx context.Context, s source, fileName string) (sourceEpisode, bool, error) {
+	result, err := c.identifyPlan(ctx, s, singleMatch(fileName))
+	return result.episode, result.episode.ID > 0, err
+}
+
+type matchListing struct {
+	episodes    []sourceEpisode
+	dandanEmpty bool
+}
+
+func (c sourceClient) matchCandidates(ctx context.Context, s source, fileName string) (matchListing, error) {
 	body := struct {
 		FileName      string  `json:"fileName"`
 		FileHash      *string `json:"fileHash"`
@@ -277,36 +383,48 @@ func (c sourceClient) identify(ctx context.Context, s source, fileName string) (
 	}{FileName: fileName, MatchMode: "fileNameOnly"}
 	var result struct {
 		upstreamResult
-		IsMatched *bool `json:"isMatched"`
-		Matches   []struct {
+		IsMatched    *bool           `json:"isMatched"`
+		ErrorMessage json.RawMessage `json:"errorMessage"`
+		Matches      []struct {
 			upstreamEpisode
-			AnimeID         json.Number `json:"animeId"`
-			AnimeTitle      string      `json:"animeTitle"`
-			Type            string      `json:"type"`
-			TypeDescription string      `json:"typeDescription"`
+			AnimeID         json.Number     `json:"animeId"`
+			AnimeTitle      string          `json:"animeTitle"`
+			Type            string          `json:"type"`
+			TypeDescription string          `json:"typeDescription"`
+			StartDate       string          `json:"startDate"`
+			Year            upstreamText    `json:"year"`
+			Aliases         upstreamAliases `json:"aliases"`
 		} `json:"matches"`
 	}
 	if err := c.json(ctx, s, "/match", nil, body, &result); err != nil {
-		return sourceEpisode{}, false, err
+		return matchListing{}, err
 	}
 	if err := result.check(); err != nil {
-		return sourceEpisode{}, false, err
+		return matchListing{}, err
 	}
-	if result.IsMatched != nil && !*result.IsMatched {
-		return sourceEpisode{}, false, nil
+	if result.IsMatched == nil && result.Matches == nil {
+		return matchListing{}, errors.New("上游没有返回可读取的匹配结果")
 	}
+	var episodes []sourceEpisode
 	for _, match := range result.Matches {
-		id, _ := match.ID.Int64()
-		if id > 0 {
+		id, err := match.ID.Int64()
+		if err == nil && id > 0 {
 			animeID, _ := match.AnimeID.Int64()
-			return sourceEpisode{
+			episodes = append(episodes, sourceEpisode{
 				ID: id, AnimeID: animeID, AnimeTitle: match.AnimeTitle,
 				Title: match.Title, Type: match.Type, TypeDescription: match.TypeDescription,
-				SeasonID: match.SeasonID, Number: match.Number, AirDate: match.AirDate,
-			}, true, nil
+				SeasonID: string(match.SeasonID), Number: string(match.Number), AirDate: match.AirDate, StartDate: match.StartDate,
+				SeasonNumber: string(match.SeasonNumber), Year: string(match.Year), Aliases: match.Aliases,
+				Suggested: result.IsMatched != nil && !*result.IsMatched,
+				confirmed: result.IsMatched != nil && *result.IsMatched,
+			})
 		}
 	}
-	return sourceEpisode{}, false, nil
+	// This envelope is a hint for choosing one existing fallback, never
+	// evidence that a candidate is right or a request to add another retry.
+	empty := result.Success != nil && *result.Success && result.IsMatched != nil && !*result.IsMatched &&
+		result.Matches != nil && len(result.Matches) == 0 && string(result.ErrorMessage) == `""`
+	return matchListing{episodes: episodes, dandanEmpty: empty}, nil
 }
 
 func (c sourceClient) search(ctx context.Context, s source, keyword string, season ...string) ([]sourceAnime, error) {
@@ -314,7 +432,7 @@ func (c sourceClient) search(ctx context.Context, s source, keyword string, seas
 	if len(season) > 0 && season[0] != "" {
 		query.Set("season", season[0])
 	}
-	animes, err := c.searchAnimes(ctx, s, "/search/anime", query)
+	animes, _, err := c.searchAnimes(ctx, s, "/search/anime", query)
 	if err != nil {
 		return nil, err
 	}
@@ -328,11 +446,7 @@ func (c sourceClient) search(ctx context.Context, s source, keyword string, seas
 }
 
 func (c sourceClient) episodes(ctx context.Context, s source, keyword string, number ...string) ([]sourceEpisode, error) {
-	query := url.Values{"anime": {keyword}, "keyword": {keyword}}
-	if len(number) > 0 && number[0] != "" {
-		query.Set("episode", number[0])
-	}
-	animes, err := c.searchAnimes(ctx, s, "/search/episodes", query)
+	animes, _, err := c.episodeListings(ctx, s, keyword, number...)
 	if err != nil {
 		return nil, err
 	}
@@ -343,15 +457,30 @@ func (c sourceClient) episodes(ctx context.Context, s source, keyword string, nu
 	return results, nil
 }
 
-func (c sourceClient) searchAnimes(ctx context.Context, s source, path string, query url.Values) ([]upstreamAnime, error) {
+// Preserve catalog boundaries for order checks. Combining episodes from
+// different shows or platforms can create a spurious continuous sequence.
+func (c sourceClient) episodeListings(ctx context.Context, s source, keyword string, number ...string) ([]upstreamAnime, bool, error) {
+	query := url.Values{"anime": {keyword}, "keyword": {keyword}}
+	if len(number) > 0 && number[0] != "" {
+		query.Set("episode", number[0])
+	}
+	return c.searchAnimes(ctx, s, "/search/episodes", query)
+}
+
+func (c sourceClient) searchAnimes(ctx context.Context, s source, path string, query url.Values) ([]upstreamAnime, bool, error) {
 	var result struct {
 		upstreamResult
-		Animes []upstreamAnime `json:"animes"`
+		Animes  []upstreamAnime `json:"animes"`
+		HasMore json.RawMessage `json:"hasMore"`
 	}
 	if err := c.json(ctx, s, path, query, nil, &result); err != nil {
-		return nil, err
+		return nil, false, err
 	}
-	return result.Animes, result.check()
+	// Implementations also use 0/1 or strings. Malformed pagination must
+	// not invalidate regular searches, or prove a directory complete.
+	more := strings.ToLower(strings.Trim(string(result.HasMore), " \t\r\n\""))
+	partial := more != "" && more != "false" && more != "0" && more != "null"
+	return result.Animes, partial, result.check()
 }
 
 func (c sourceClient) bangumi(ctx context.Context, s source, id int64) (sourceAnime, []sourceEpisode, error) {
@@ -389,14 +518,26 @@ type upstreamComment struct {
 	Text  string       `json:"text"`
 }
 
+type invalidComments string
+
+func (e invalidComments) Error() string { return string(e) }
+
 func (c sourceClient) comments(ctx context.Context, s source, id int64, ordinal int) ([]comment, error) {
-	body, err := c.fetch(ctx, s, "/comment/"+strconv.FormatInt(id, 10), url.Values{"format": {"json"}}, nil, maxUpstreamCommentBody)
+	return c.readComments(ctx, s, id, ordinal, c.commentRead(ctx, false))
+}
+
+func (c sourceClient) readComments(ctx context.Context, s source, id int64, ordinal int, read *commentRead) ([]comment, error) {
+	body, err := c.fetchRequest(ctx, s, "/comment/"+strconv.FormatInt(id, 10), url.Values{"format": {"json"}}, nil, maxUpstreamCommentBody, read)
 	if err != nil {
 		return nil, err
 	}
+	decoding := time.Now()
+	defer func() {
+		read.fields = append(read.fields, "parseMs", time.Since(decoding).Milliseconds())
+	}()
 	body = bytes.TrimSpace(bytes.TrimPrefix(body, []byte{0xef, 0xbb, 0xbf}))
 	if len(body) == 0 {
-		return nil, errors.New("上游没有返回弹幕数据")
+		return nil, invalidComments("上游没有返回弹幕数据")
 	}
 	var collector commentCollector
 	if body[0] == '<' {
@@ -408,13 +549,13 @@ func (c sourceClient) comments(ctx context.Context, s source, id int64, ordinal 
 				Comments json.RawMessage `json:"comments"`
 			}
 			if err := json.Unmarshal(body, &envelope); err != nil {
-				return nil, errors.New("上游返回的弹幕 JSON 无法读取")
+				return nil, invalidComments("上游返回的弹幕 JSON 无法读取")
 			}
 			if err := envelope.check(); err != nil {
 				return nil, err
 			}
-			if len(envelope.Comments) == 0 {
-				return nil, errors.New("上游没有返回可读取的弹幕列表")
+			if len(envelope.Comments) == 0 || bytes.Equal(envelope.Comments, []byte("null")) {
+				return nil, invalidComments("上游没有返回可读取的弹幕列表")
 			}
 			body = envelope.Comments
 		}
@@ -423,6 +564,15 @@ func (c sourceClient) comments(ctx context.Context, s source, id int64, ordinal 
 	if err != nil {
 		return nil, err
 	}
+	if collector.invalid > 0 {
+		read.fields = append(read.fields, "invalidCommentCount", collector.invalid)
+		if collector.received == 0 {
+			return nil, invalidComments("上游返回了弹幕，但所有条目的时间、格式或内容均无效")
+		}
+	}
+	if collector.received > 0 && collector.shortest.Text == "" {
+		return nil, invalidComments("上游返回的单条弹幕均超过大小限制")
+	}
 	return collector.result(ctx, ordinal), nil
 }
 
@@ -430,6 +580,7 @@ type commentCollector struct {
 	items       []comment
 	ranks       []uint64
 	received    int
+	invalid     int
 	textBytes   int
 	sampleShift uint
 	shortest    comment
@@ -438,6 +589,7 @@ type commentCollector struct {
 func (b *commentCollector) add(item upstreamComment) {
 	entry, ok := item.comment()
 	if !ok {
+		b.invalid++
 		return
 	}
 	b.received++
@@ -492,11 +644,8 @@ func (b *commentCollector) result(ctx context.Context, ordinal int) []comment {
 }
 
 func decodeJSONComments(ctx context.Context, body []byte, collector *commentCollector) error {
-	if bytes.Equal(body, []byte("null")) {
-		return nil
-	}
 	decoder := json.NewDecoder(bytes.NewReader(body))
-	invalid := errors.New("上游返回的弹幕 JSON 无法读取")
+	invalid := invalidComments("上游返回的弹幕 JSON 无法读取")
 	if token, err := decoder.Token(); err != nil || token != json.Delim('[') {
 		return invalid
 	}
@@ -521,7 +670,7 @@ func decodeJSONComments(ctx context.Context, body []byte, collector *commentColl
 
 func decodeXMLComments(ctx context.Context, body []byte, collector *commentCollector) error {
 	decoder := xml.NewDecoder(bytes.NewReader(body))
-	invalid := errors.New("上游返回的弹幕 XML 无法读取")
+	invalid := invalidComments("上游返回的弹幕 XML 无法读取")
 	var seenRoot bool
 	for {
 		if err := ctx.Err(); err != nil {
@@ -557,6 +706,7 @@ func decodeXMLComments(ctx context.Context, body []byte, collector *commentColle
 		}
 		fields := strings.SplitN(item.P, ",", 5)
 		if len(fields) < 4 {
+			collector.invalid++
 			continue
 		}
 		collector.add(upstreamComment{
@@ -622,6 +772,10 @@ func (c sourceClient) json(ctx context.Context, s source, path string, query url
 }
 
 func (c sourceClient) fetch(ctx context.Context, s source, endpoint string, query url.Values, body any, limit int64) ([]byte, error) {
+	return c.fetchRequest(ctx, s, endpoint, query, body, limit, nil)
+}
+
+func (c sourceClient) fetchRequest(ctx context.Context, s source, endpoint string, query url.Values, body any, limit int64, read *commentRead) ([]byte, error) {
 	target, err := url.Parse(s.URL)
 	if err != nil {
 		return nil, errors.New("弹幕接口地址无法解析")
@@ -651,7 +805,29 @@ func (c sourceClient) fetch(ctx context.Context, s source, endpoint string, quer
 		}
 		reader = bytes.NewReader(payload)
 	}
-	requestContext, phase := traceUpstream(ctx)
+	if c.limiter != nil {
+		queueStarted := time.Now()
+		queueContext, cancelQueue := context.WithTimeout(ctx, sourceHTTPTimeout)
+		release, err := c.limiter.acquire(queueContext, s.URL)
+		cancelQueue()
+		if read != nil {
+			read.fields = append(read.fields, "queueMs", time.Since(queueStarted).Milliseconds())
+		}
+		if err != nil {
+			return nil, err
+		}
+		defer release()
+	}
+	timeout := sourceHTTPTimeout
+	if read != nil {
+		timeout = read.budget
+	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	started := time.Now()
+	var sent atomic.Int64
+	sent.Store(-1)
+	requestContext, phase := traceUpstream(ctx, started, &sent)
 	request, err := http.NewRequestWithContext(requestContext, method, target.String(), reader)
 	if err != nil {
 		return nil, errors.New("无法创建上游弹幕请求")
@@ -664,24 +840,26 @@ func (c sourceClient) fetch(ctx context.Context, s source, endpoint string, quer
 	if client == nil {
 		client = http.DefaultClient
 	}
-	if c.limiter != nil {
-		queueContext, cancelQueue := context.WithTimeout(ctx, sourceHTTPTimeout)
-		release, err := c.limiter.acquire(queueContext, s.URL)
-		cancelQueue()
-		if err != nil {
-			return nil, err
-		}
-		defer release()
-	}
 	response, err := client.Do(request)
+	if read != nil {
+		status := 0
+		if response != nil {
+			status = response.StatusCode
+		}
+		read.headers(time.Since(started), time.Duration(sent.Load()), status)
+	}
 	if err != nil {
 		return nil, upstreamConnectionError(ctx, err, upstreamPhase(phase.Load()))
 	}
 	defer response.Body.Close()
 	if response.StatusCode < http.StatusOK || response.StatusCode >= http.StatusMultipleChoices {
-		return nil, fmt.Errorf("上游弹幕接口返回 HTTP %d", response.StatusCode)
+		return nil, upstreamStatus(response.StatusCode)
 	}
+	download := time.Now()
 	data, err := io.ReadAll(io.LimitReader(response.Body, limit+1))
+	if read != nil {
+		read.fields = append(read.fields, "downloadMs", time.Since(download).Milliseconds(), "bodyBytes", len(data))
+	}
 	if err != nil {
 		if failure := upstreamTimingError(ctx, err, upstreamBody); failure != nil {
 			return nil, failure
@@ -692,6 +870,12 @@ func (c sourceClient) fetch(ctx context.Context, s source, endpoint string, quer
 		return nil, upstreamBodyTooLarge{limit: limit}
 	}
 	return data, nil
+}
+
+type upstreamStatus int
+
+func (s upstreamStatus) Error() string {
+	return fmt.Sprintf("上游弹幕接口返回 HTTP %d", s)
 }
 
 type upstreamBodyTooLarge struct {

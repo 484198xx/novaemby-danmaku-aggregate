@@ -6,10 +6,12 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"net/http"
 	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -23,9 +25,11 @@ const (
 var errSourcesUnavailable = errors.New("all danmaku sources failed")
 
 type aggregator struct {
-	client   sourceClient
-	cacheDir string
-	timings  sourceTimings
+	client    sourceClient
+	cacheDir  string
+	timings   sourceTimings
+	history   matchHistory
+	assistant atomic.Pointer[titleAssistant]
 
 	mu           sync.Mutex
 	inflight     map[string]*aggregateFlight
@@ -37,6 +41,8 @@ type aggregator struct {
 type aggregateFlight struct {
 	requestID    string
 	diagnostics  *diagnosticLog
+	waiters      int // protected by aggregator.mu
+	cancel       context.CancelFunc
 	previewReady chan struct{}
 	preview      []comment
 	done         chan struct{}
@@ -66,6 +72,10 @@ func (a *aggregator) resolve(ctx context.Context, sources []source, mode, fileNa
 }
 
 func (a *aggregator) resolveSeed(ctx context.Context, sources []source, mode, fileName string, seedSource int, seedID int64) ([]comment, error) {
+	return a.resolvePlan(ctx, sources, mode, singleMatch(fileName), seedSource, seedID)
+}
+
+func (a *aggregator) resolvePlan(ctx context.Context, sources []source, mode string, plan matchPlan, seedSource int, seedID int64) ([]comment, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -76,13 +86,17 @@ func (a *aggregator) resolveSeed(ctx context.Context, sources []source, mode, fi
 	if seedSource < 0 || seedSource >= len(sources) || seedID <= 0 {
 		seedSource, seedID = -1, 0
 	}
-	key := aggregateCacheKey(sources, mode, fileName, seedSource, seedID)
+	if plan.native && seedSource < 0 {
+		plan.assistant = a.assistant.Load()
+	}
+	key := aggregateCacheKey(sources, mode, plan, seedSource, seedID)
 	lookupStarted := time.Now()
 	comments, cacheStatus := a.readCache(key)
 	switch cacheStatus {
 	case cacheHit:
 		trace(ctx, "aggregate.cache.hit", "读取弹幕缓存", "commentCount", len(comments),
 			"elapsedMs", time.Since(lookupStarted).Milliseconds())
+		plan.skipAI(ctx, "已命中弹幕缓存")
 		return comments, nil
 	case cacheDisabled:
 		trace(ctx, "aggregate.cache.disabled", "弹幕缓存已关闭")
@@ -96,15 +110,18 @@ func (a *aggregator) resolveSeed(ctx context.Context, sources []source, mode, fi
 	flight := a.inflight[key]
 	shared := flight != nil
 	if flight == nil {
-		flight = &aggregateFlight{requestID: request.id, diagnostics: request.log, done: make(chan struct{})}
+		flightCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
+		flight = &aggregateFlight{requestID: request.id, diagnostics: request.log, done: make(chan struct{}), cancel: cancel}
 		if mode == "progressive" {
 			flight.previewReady = make(chan struct{})
 		}
 		a.inflight[key] = flight
 		// Multiple viewers can wait for the same upstream requests independently.
-		go a.runFlight(context.WithoutCancel(ctx), flight, key, sources, mode, fileName, seedSource, seedID)
+		go a.runFlight(flightCtx, flight, key, sources, mode, plan, seedSource, seedID)
 	}
+	flight.waiters++
 	a.mu.Unlock()
+	defer a.leaveFlight(key, flight)
 
 	if shared {
 		sharedRequestID := ""
@@ -131,10 +148,25 @@ func (a *aggregator) resolveSeed(ctx context.Context, sources []source, mode, fi
 	}
 }
 
-func (a *aggregator) runFlight(ctx context.Context, flight *aggregateFlight, key string, sources []source, mode, fileName string, seedSource int, seedID int64) {
-	defer func() {
-		a.mu.Lock()
+func (a *aggregator) leaveFlight(key string, flight *aggregateFlight) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	flight.waiters--
+	if flight.waiters == 0 && a.inflight[key] == flight && !a.cacheActive() {
+		// A fresh playback must not join a canceled download. Other viewers
+		// and cached progressive previews may still need their shared query.
 		delete(a.inflight, key)
+		flight.cancel()
+	}
+}
+
+func (a *aggregator) runFlight(ctx context.Context, flight *aggregateFlight, key string, sources []source, mode string, plan matchPlan, seedSource int, seedID int64) {
+	defer func() {
+		flight.cancel()
+		a.mu.Lock()
+		if a.inflight[key] == flight {
+			delete(a.inflight, key)
+		}
 		close(flight.done)
 		a.mu.Unlock()
 	}()
@@ -144,41 +176,61 @@ func (a *aggregator) runFlight(ctx context.Context, flight *aggregateFlight, key
 	if cacheStatus == cacheHit {
 		trace(ctx, "aggregate.cache.hit", "读取刚写入的弹幕缓存", "commentCount", len(comments),
 			"elapsedMs", time.Since(lookupStarted).Milliseconds())
+		plan.skipAI(ctx, "已命中弹幕缓存")
 		flight.comments = comments
 		return
 	}
 	ctx, cancel := context.WithTimeout(ctx, aggregateTimeout)
 	defer cancel()
 	var publishPreview func([]comment)
-	if flight.previewReady != nil {
+	if flight.previewReady != nil && cacheStatus != cacheDisabled {
 		publishPreview = func(comments []comment) {
 			flight.preview = comments
 			close(flight.previewReady)
 		}
 	}
-	comments, complete, err := a.fetch(ctx, sources, mode, fileName, seedSource, seedID, publishPreview)
+	comments, complete, err := a.fetch(ctx, sources, mode, plan, seedSource, seedID, publishPreview)
 	flight.comments, flight.err = comments, err
-	if err == nil && (complete || mode == "progressive" && len(comments) > 0) {
+	if cacheStatus == cacheDisabled || err != nil {
+		return
+	}
+	if len(comments) == 0 {
+		trace(ctx, "aggregate.cache.skipped", "未取得弹幕，不缓存空结果，下次请求会重新查询")
+		return
+	}
+	if complete || mode == "progressive" {
 		writeStarted := time.Now()
 		outcome := a.writeCache(key, comments, complete)
 		if outcome != "disabled" {
 			trace(ctx, "aggregate.cache.write", "弹幕缓存写入结果", "outcome", outcome,
 				"commentCount", len(comments), "elapsedMs", time.Since(writeStarted).Milliseconds())
-		} else if cacheStatus != cacheDisabled {
+		} else {
 			trace(ctx, "aggregate.cache.disabled", "弹幕缓存已关闭")
 		}
-	} else if err == nil && cacheStatus != cacheDisabled {
+	} else {
 		trace(ctx, "aggregate.cache.skipped", "有弹幕源未完成，本次结果不写缓存")
 	}
 }
 
 type aggregateSourceResult struct {
-	index    int
-	comments []comment
-	err      error
+	index        int
+	comments     []comment
+	err          error
+	matched      bool
+	fromCatalog  bool
+	missedTitles []string
+	tiedTitles   bool
+	rejected     bool
 }
 
-func (a *aggregator) fetch(ctx context.Context, sources []source, mode, fileName string, seedSource int, seedID int64, publishPreview func([]comment)) ([]comment, bool, error) {
+type aggregateBatch struct {
+	groups               [][]comment
+	completed, successes int
+	complete             bool
+	alias                aiLookup
+}
+
+func (a *aggregator) fetch(ctx context.Context, sources []source, mode string, plan matchPlan, seedSource int, seedID int64, publishPreview func([]comment)) ([]comment, bool, error) {
 	started := time.Now()
 	order := make([]int, 0, len(sources))
 	if seedSource >= 0 {
@@ -189,22 +241,78 @@ func (a *aggregator) fetch(ctx context.Context, sources []source, mode, fileName
 			order = append(order, index)
 		}
 	}
+	// One writer per source. The second pass cannot start until every
+	// first-pass worker has finished. Nothing is stored across playbacks.
+	var excluded []rejectedIssues
+	if plan.hasLocalIssue() && plan.assistant != nil {
+		excluded = make([]rejectedIssues, len(sources))
+		for i := range excluded {
+			excluded[i] = make(rejectedIssues)
+		}
+	}
+	batch := a.fetchSources(ctx, sources, order, excluded, mode, plan, seedSource, seedID, publishPreview)
+	// Wait until all ordinary workers release their permits. Never send
+	// another request to a failed source or renumber sources in the log.
+	if plan.native && seedSource < 0 {
+		if retry, ok := batch.alias.followUp(ctx, plan, batch.completed, len(order)); ok {
+			indices := batch.alias.indices
+			sort.Ints(indices)
+			next := a.fetchSources(ctx, sources, indices, excluded, mode, retry, -1, 0, publishPreview)
+			// The second pass replaces only the healthy misses. Keep initial
+			// failures, total elapsed time, and progressive/cache semantics.
+			batch.completed += next.completed - len(indices)
+			batch.successes += next.successes - len(indices)
+			batch.complete = batch.complete && next.complete
+			batch.groups = next.groups
+		}
+	}
+	if ctx.Err() == context.Canceled {
+		trace(ctx, "aggregate.canceled", "所有等待者都已取消，停止上游查询", "elapsedMs", time.Since(started).Milliseconds())
+		return nil, false, context.Canceled
+	}
+	if batch.successes == 0 {
+		trace(ctx, "aggregate.failed", "没有弹幕源成功响应", "mode", mode,
+			"sourceCount", len(order), "failedSourceCount", batch.completed,
+			"unfinishedSourceCount", len(order)-batch.completed, "elapsedMs", time.Since(started).Milliseconds())
+		return nil, false, errSourcesUnavailable
+	}
+	comments, inputCount, uniqueCount := combineComments(batch.groups)
+	trace(ctx, "aggregate.completed", "弹幕聚合完成", "mode", mode, "sourceCount", len(order),
+		"successfulSourceCount", batch.successes, "failedSourceCount", batch.completed-batch.successes,
+		"complete", batch.complete, "inputCommentCount", inputCount, "deduplicatedCommentCount", uniqueCount,
+		"commentCount", len(comments), "elapsedMs", time.Since(started).Milliseconds())
+	return comments, batch.complete, nil
+}
+
+func (a *aggregator) fetchSources(ctx context.Context, sources []source, order []int, excluded []rejectedIssues, mode string, plan matchPlan, seedSource int, seedID int64, publishPreview func([]comment)) aggregateBatch {
 	fetchOne := func(sourceCtx context.Context, position, index int) aggregateSourceResult {
 		// Upstream client errors contain fixed descriptions and numeric status codes.
 		ordinal := index + 1
 		upstream := sources[index]
 		queueStarted := time.Now()
-		release, err := a.client.limiter.acquire(sourceCtx, upstream.URL)
+		queueCtx := sourceCtx
+		if !plan.verifyUntil.IsZero() {
+			var cancel context.CancelFunc
+			queueCtx, cancel = context.WithDeadline(sourceCtx, plan.verifyUntil)
+			defer cancel()
+		}
+		release, err := a.client.limiter.acquire(queueCtx, upstream.URL)
 		if err != nil {
+			if sourceCtx.Err() == context.Canceled {
+				return aggregateSourceResult{index: position, err: context.Canceled}
+			}
 			trace(sourceCtx, "aggregate.source.skipped", "等候上游请求名额时已结束",
-				"sourceOrdinal", ordinal, "elapsedMs", time.Since(queueStarted).Milliseconds(), "error", err.Error())
+				"sourceOrdinal", ordinal, "elapsedMs", time.Since(queueStarted).Milliseconds(), "error", err.Error(),
+				"failure", sourceFailure(err))
 			return aggregateSourceResult{index: position, err: err}
 		}
 		defer release()
+		queueMs := time.Since(queueStarted).Milliseconds()
 		// This copy is used only for the source whose permit is held here.
 		client := a.client
 		client.limiter = nil
 		id := seedID
+		var chosen matchName
 		if index != seedSource {
 			// Keep part of the source budget for reading comments after a successful match.
 			remaining := remainingAggregateBudget(sourceCtx)
@@ -213,29 +321,62 @@ func (a *aggregator) fetch(ctx context.Context, sources []source, mode, fileName
 				estimate, _ := a.timings.budget(upstream.URL)
 				matchBudget = max(matchBudget, min(estimate, remaining-remaining/8))
 			}
+			if !plan.verifyUntil.IsZero() {
+				matchBudget = min(matchBudget, max(time.Duration(0), time.Until(plan.verifyUntil)))
+			}
 			matchContext, cancelMatch := context.WithTimeout(sourceCtx, matchBudget)
 			trace(sourceCtx, "aggregate.match.started", "开始匹配弹幕剧集", "sourceOrdinal", ordinal,
-				"budgetMs", matchBudget.Milliseconds())
+				"budgetMs", matchBudget.Milliseconds(), "queueMs", queueMs)
 			matchStarted := time.Now()
-			matchedID, found, err := client.match(matchContext, upstream, fileName)
+			ordered, preferred, skipped := a.history.order(upstream.URL, plan)
+			if excluded != nil {
+				ordered.rejectedIssues = excluded[index]
+			}
+			match, err := client.identifyPlan(matchContext, upstream, ordered)
 			cancelMatch()
+			if sourceCtx.Err() == context.Canceled {
+				return aggregateSourceResult{index: position, err: context.Canceled}
+			}
+			a.history.observeSearch(upstream.URL, match.searchStatus)
+			usedPreferred := preferred && match.attempts == 1 && methodKey(match.name) == methodKey(ordered.Names[0])
+			if preferred && (!usedPreferred || err == nil && match.episode.ID == 0) {
+				a.history.record(upstream.URL, plan, ordered.Names[0], false)
+			}
 			matchElapsed := time.Since(matchStarted)
 			a.timings.observe(upstream.URL, false, matchElapsed, err)
 			elapsed := matchElapsed.Milliseconds()
 			if err != nil {
-				trace(sourceCtx, "aggregate.match.error", "匹配弹幕剧集失败", "sourceOrdinal", ordinal,
-					"elapsedMs", elapsed, "error", err.Error())
+				trace(sourceCtx, "aggregate.match.error", "匹配弹幕失败", "sourceOrdinal", ordinal,
+					"elapsedMs", elapsed, "error", err.Error(), "attempts", match.attempts, "matchMethod", match.name.Via,
+					"matchCalls", match.calls, "failure", sourceFailure(err))
 				return aggregateSourceResult{index: position, err: err}
 			}
-			trace(sourceCtx, "aggregate.match.result", "弹幕剧集匹配完成", "sourceOrdinal", ordinal,
-				"matched", found, "elapsedMs", elapsed)
-			if !found {
-				return aggregateSourceResult{index: position}
+			id = match.episode.ID
+			chosen = match.name
+			alias := ""
+			if id != 0 && match.name.Title != plan.Names[0].Title {
+				alias = match.name.Title
 			}
-			id = matchedID
+			if skipped && id == 0 && match.reason == "" {
+				match.reason = "已跳过近期不可用的分集搜索"
+			}
+			trace(sourceCtx, "aggregate.match.result", "弹幕匹配完成", "sourceOrdinal", ordinal,
+				"matched", id > 0, "elapsedMs", elapsed, "attempts", match.attempts,
+				"matchMethod", match.name.Via, "matchedTitle", alias, "reason", match.reason,
+				"preferredMatch", usedPreferred && id > 0, "matchCalls", match.calls)
+			if id == 0 {
+				if plan.hasLocalIssue() && !match.issueMissing {
+					// Distinguish a catalog conflict from an unsupported search.
+					return aggregateSourceResult{index: position, rejected: match.rejected && match.searchStatus == http.StatusOK}
+				}
+				if !match.rejected && !skipped && (match.searchStatus == 0 || match.searchStatus == http.StatusOK) {
+					return aggregateSourceResult{index: position, missedTitles: match.triedTitles, tiedTitles: match.tiedTitles}
+				}
+				return aggregateSourceResult{index: position, rejected: match.rejected}
+			}
 		} else {
 			trace(sourceCtx, "aggregate.match.skipped", "沿用已选弹幕剧集", "sourceOrdinal", ordinal,
-				"reason", "selected_episode", "elapsedMs", 0)
+				"reason", "selected_episode", "elapsedMs", 0, "queueMs", queueMs)
 		}
 		readCtx := sourceCtx
 		if mode == "fallback" && index != seedSource && position+1 < len(order) {
@@ -249,37 +390,52 @@ func (a *aggregator) fetch(ctx context.Context, sources []source, mode, fileName
 				defer cancelRead()
 			}
 		}
+		read := client.commentRead(readCtx, len(order) == 1)
 		trace(readCtx, "aggregate.comments.started", "开始读取上游弹幕", "sourceOrdinal", ordinal,
-			"budgetMs", min(sourceHTTPTimeout, remainingAggregateBudget(readCtx)).Milliseconds())
+			"operation", "GET /api/v2/comment/{id}?format=json",
+			"budgetMs", read.budget.Milliseconds())
 		commentsStarted := time.Now()
-		comments, err := client.comments(readCtx, upstream, id, ordinal)
+		comments, err := client.readComments(readCtx, upstream, id, ordinal, read)
+		if readCtx.Err() == context.Canceled {
+			return aggregateSourceResult{index: position, err: context.Canceled}
+		}
 		readElapsed := time.Since(commentsStarted)
 		a.timings.observe(upstream.URL, true, readElapsed, err)
 		elapsed := readElapsed.Milliseconds()
 		if err != nil {
-			trace(readCtx, "aggregate.comments.error", "读取上游弹幕失败", "sourceOrdinal", ordinal,
-				"elapsedMs", elapsed, "error", err.Error())
+			read.trace(readCtx, "aggregate.comments.error", "读取上游弹幕失败", "sourceOrdinal", ordinal,
+				"elapsedMs", elapsed, "error", err.Error(), "failure", sourceFailure(err))
 		} else {
-			trace(readCtx, "aggregate.comments.result", "上游弹幕读取完成", "sourceOrdinal", ordinal,
+			if index != seedSource {
+				a.history.record(upstream.URL, plan, chosen, len(comments) > 0)
+			}
+			read.trace(readCtx, "aggregate.comments.result", "上游弹幕读取完成", "sourceOrdinal", ordinal,
 				"commentCount", len(comments), "elapsedMs", elapsed)
 		}
-		return aggregateSourceResult{index: position, comments: comments, err: err}
+		return aggregateSourceResult{index: position, matched: true, fromCatalog: chosen.catalog, comments: comments, err: err}
 	}
 
-	successes, completed := 0, 0
-	finish := func(groups [][]comment, complete bool) ([]comment, bool, error) {
-		if successes == 0 {
-			trace(ctx, "aggregate.failed", "没有弹幕源成功响应", "mode", mode,
-				"sourceCount", len(order), "failedSourceCount", completed,
-				"unfinishedSourceCount", len(order)-completed, "elapsedMs", time.Since(started).Milliseconds())
-			return nil, false, errSourcesUnavailable
+	var batch aggregateBatch
+	record := func(r aggregateSourceResult) {
+		batch.completed++
+		if r.err == nil {
+			batch.successes++
 		}
-		comments, inputCount, uniqueCount := combineComments(groups)
-		trace(ctx, "aggregate.completed", "弹幕聚合完成", "mode", mode, "sourceCount", len(order),
-			"successfulSourceCount", successes, "failedSourceCount", completed-successes,
-			"complete", complete, "inputCommentCount", inputCount, "deduplicatedCommentCount", uniqueCount,
-			"commentCount", len(comments), "elapsedMs", time.Since(started).Milliseconds())
-		return comments, complete, nil
+		if plan.assistant != nil {
+			batch.alias.record(order[r.index], r)
+		}
+	}
+	finish := func(groups [][]comment, complete bool) aggregateBatch {
+		batch.groups, batch.complete = groups, complete
+		return batch
+	}
+	if len(order) == 1 {
+		// No racing workers or preview for a single source. Record a queue
+		// deadline before summarizing the request, even at the overall limit.
+		trace(ctx, "aggregate.started", "查询单个弹幕源", "mode", mode, "sourceCount", 1)
+		result := fetchOne(ctx, 0, order[0])
+		record(result)
+		return finish([][]comment{result.comments}, result.err == nil)
 	}
 	if mode == "fallback" {
 		trace(ctx, "aggregate.started", "按优先级查询弹幕源", "mode", mode, "sourceCount", len(order))
@@ -299,46 +455,54 @@ func (a *aggregator) fetch(ctx context.Context, sources []source, mode, fileName
 			sourceContext, cancel := context.WithTimeout(ctx, budget)
 			result := fetchOne(sourceContext, position, index)
 			cancel()
-			completed++
+			record(result)
 			if result.err != nil {
 				continue
 			}
-			successes++
 			if len(result.comments) > 0 {
 				trace(ctx, "aggregate.fallback.selected", "采用已返回弹幕的来源", "sourceOrdinal", index+1,
 					"skippedSourceCount", len(order)-position-1)
-				return finish([][]comment{result.comments}, successes == position+1)
+				return finish([][]comment{result.comments}, batch.successes == position+1)
 			}
 		}
-		return finish(nil, successes == len(order))
+		return finish(nil, batch.successes == len(order))
 	}
 
 	trace(ctx, "aggregate.started", "并行查询并合并弹幕源", "mode", mode,
 		"sourceCount", len(order), "workerCount", len(order))
 	results := make(chan aggregateSourceResult, len(order))
+	workerCtx, stopWorkers := context.WithCancel(ctx)
+	defer stopWorkers()
 	for position, index := range order {
 		go func() {
-			results <- fetchOne(ctx, position, index)
+			results <- fetchOne(workerCtx, position, index)
 		}()
 	}
 	groups := make([][]comment, len(order))
 	var previewTimer *time.Timer
 	var previewDeadline <-chan time.Time
 collect:
-	for completed < len(order) {
+	for batch.completed < len(order) {
 		select {
 		case result := <-results:
-			completed++
+			record(result)
 			if result.err == nil {
-				successes++
 				groups[result.index] = result.comments
-				if publishPreview != nil && previewTimer == nil && len(result.comments) > 0 {
+				if mode == "progressive" && previewTimer == nil && len(result.comments) > 0 {
 					previewTimer = time.NewTimer(progressiveWindow)
 					defer previewTimer.Stop()
 					previewDeadline = previewTimer.C
 				}
 			}
 		case <-previewDeadline:
+			// Without a cache, late comments have no consumer. Finish the
+			// flight so a replay cannot reuse this preview while sources stall.
+			if publishPreview == nil || !a.cacheActive() {
+				stopWorkers()
+				trace(ctx, "aggregate.progressive.stopped", "快速聚合已结束，弹幕缓存已关闭，停止等待其余来源",
+					"stoppedSourceCount", len(order)-batch.completed, "sourceCount", len(sources))
+				return finish(groups, false)
+			}
 			comments, _, _ := combineComments(groups)
 			publishPreview(comments)
 			previewDeadline = nil
@@ -346,7 +510,7 @@ collect:
 			break collect
 		}
 	}
-	return finish(groups, successes == len(order))
+	return finish(groups, batch.successes == len(order))
 }
 
 func (a *aggregator) fallbackReserve(sources []source, order []int, remaining time.Duration) time.Duration {
@@ -404,14 +568,19 @@ func combineComments(groups [][]comment) ([]comment, int, int) {
 	return unique, total, len(unique)
 }
 
-func aggregateCacheKey(sources []source, mode, fileName string, seedSource int, seedID int64) string {
+func aggregateCacheKey(sources []source, mode string, plan matchPlan, seedSource int, seedID int64) string {
+	if plan.assistant != nil {
+		// Keep existing non-AI keys byte-for-byte compatible. An opt-in
+		// result cannot be replayed after disabling AI or changing models.
+		mode += "\x00title-ai\x00" + plan.assistant.endpoint + "\x00" + plan.assistant.model
+	}
 	key, _ := json.Marshal(struct {
 		Sources    []source
 		Mode       string
-		FileName   string
+		Plan       matchPlan
 		SeedSource int
 		SeedID     int64
-	}{sources, mode, fileName, seedSource, seedID})
+	}{sources, mode, plan, seedSource, seedID})
 	sum := sha256.Sum256(key)
 	return hex.EncodeToString(sum[:])
 }

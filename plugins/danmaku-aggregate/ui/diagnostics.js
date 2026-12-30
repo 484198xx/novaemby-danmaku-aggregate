@@ -3,6 +3,8 @@ const source = get("probe-source");
 const run = get("probe-run");
 const result = get("probe-result");
 const probeLog = get("probe-log");
+const probeTitle = get("probe-title-input");
+const probePanel = get("source-probe");
 const copy = get("copy");
 const error = get("load-error");
 if (window.self !== window.top) document.documentElement.classList.add("embedded");
@@ -17,10 +19,18 @@ const fieldNames = {
   sharedRequestId: "发起查询的请求编号",
   timeoutMs: "单次上游请求上限(ms)", budgetMs: "本阶段上限(ms)", error: "错误",
   failedSourceCount: "失败来源", unfinishedSourceCount: "未完成来源", successfulSourceCount: "成功来源",
-  skippedSourceCount: "跳过来源", workerCount: "并行请求数", complete: "完整结果",
+  skippedSourceCount: "跳过来源", stoppedSourceCount: "停止等待的来源", workerCount: "并行请求数", complete: "完整结果",
   mode: "策略", reason: "原因", outcome: "结果", matched: "已匹配", itemId: "媒体 ID",
   apiEnabled: "自定义 API", format: "格式", resultCount: "结果数", operation: "操作",
   seasonKnown: "有季号", episodeKnown: "有集号", timely: "按时完成", count: "数量",
+  titleSource: "片名来源", candidateCount: "可用查法", attempts: "尝试次数", matchMethod: "本次查法",
+  preferredMatch: "沿用上次成功的查法",
+  aiRequested: "已尝试请求模型", aiTestOK: "测试通过", aiHTTP: "模型 HTTP",
+  eligibleSourceCount: "可补查来源数", excludedSourceCount: "排除来源数",
+  failure: "失败类型", upstreamStatus: "上游 HTTP", queueMs: "等待并发名额(ms)", matchMs: "匹配(ms)",
+  readMs: "读取(ms)", sendMs: "连接与发送(ms)", waitHeadersMs: "等待响应头(ms)",
+  untilHeadersMs: "连接至响应或失败(ms)", downloadMs: "下载(ms)", parseMs: "解析(ms)",
+  bodyBytes: "读取字节", invalidCommentCount: "无效弹幕条数", matchCalls: "逐次查询",
 };
 const modeLabels = {merge: "合并去重", fallback: "优先级回退", progressive: "快速聚合"};
 
@@ -30,6 +40,7 @@ let userGroups = [];
 let sourceCount = -1;
 let sourceOptions = "";
 let probeRequest = "";
+let probeRevision = 0;
 let testing = false;
 let waiting;
 
@@ -47,8 +58,8 @@ let selectedUserKey = "";
 let selectedRequestID = "";
 const avatarLookups = new Map();
 const failedAvatars = new Map();
-const detailOnly = new Set(["userId", "userName", "device", "mediaTitle"]);
-const timelineOmissions = new Set([...detailOnly, "entry", "client", "itemId", "method", "route"]);
+const detailOnly = new Set(["userId", "userName", "device", "mediaTitle", "matchedTitle", "sourceLabel"]);
+const timelineOmissions = new Set([...detailOnly, "entry", "client", "itemId", "method", "route", "matchCalls"]);
 const resultEvents = new Set(["media.result", "compat.comments.loaded", "probe.ok", "probe.empty"]);
 const activityLabels = {
   "/match": "自动匹配弹幕",
@@ -63,6 +74,11 @@ const activityLabels = {
 function formattedFields(fields = {}, omitted = detailOnly) {
   return Object.entries(fields).filter(([name, value]) => !omitted.has(name) && value !== "" && value != null)
     .map(([name, value]) => {
+      // A copied diagnostic can be shared. Keep automatic titles in the admin view only.
+      if (name === "matchCalls") value = value.map((call) =>
+        [call.catalog ? "/search/episodes 分集目录" : call.filter ? "/search/episodes" : "/match",
+          `${call.elapsedMs}ms`, call.catalogSummary, call.outcome, call.basis].filter(Boolean).join(" ")).join(" → ");
+      if (name === "aiHTTP" && !value) value = fields.aiRequested === false ? "未请求" : "未收到响应头";
       if (value === true) value = "是";
       if (value === false) value = "否";
       if (name === "mode" && Object.hasOwn(modeLabels, value)) value = modeLabels[value];
@@ -87,7 +103,8 @@ function groupEntries(rows) {
     const end = steps.find((row) => row.event === "request.end");
     const playing = first.event === "playback.started";
     const probe = steps.some((row) => row.event.startsWith("probe."));
-    const system = probe || first.event.startsWith("plugin.");
+    const aiTest = steps.find((row) => row.event === "ai.test");
+    const system = probe || first.event.startsWith("plugin.") || first.event.startsWith("ai.");
     const kind = playing ? "开始播放" : probe ? "单源测试" : system ? first.message
       : fields.entry === "媒体服务器弹幕" ? "获取媒体弹幕"
         : activityLabels[fields.route] || "弹幕请求";
@@ -96,9 +113,23 @@ function groupEntries(rows) {
     const comments = result?.fields?.commentCount;
     const ownerID = steps.find((row) => row.event === "aggregate.shared.wait")?.fields?.sharedRequestId;
     const querySteps = requests.get(ownerID) || steps;
-    const partial = querySteps.some((row) => row.event === "aggregate.completed" && row.fields?.complete === false);
+    const aiCalled = querySteps.some((row) => row.event === "aggregate.ai.started" || row.event === "aggregate.ai.result");
+    const stopped = querySteps.some((row) => row.event === "aggregate.progressive.stopped");
+    const partial = querySteps.some((row) => row.event === "aggregate.completed" && row.fields?.complete === false
+      && (!stopped || row.fields.failedSourceCount > 0));
+    const missingTitle = steps.some((row) => row.event === "media.metadata_missing");
+    const noMatch = comments === 0 && querySteps.some((row) => row.event === "aggregate.match.result")
+      && !querySteps.some((row) => row.event === "aggregate.comments.started");
+    const singleFailure = querySteps.some((row) => row.event === "aggregate.failed" && row.fields?.sourceCount === 1)
+      && querySteps.findLast((row) => row.fields?.failure)?.fields.failure;
     let outcome = "";
-    if (end?.fields?.status >= 400) outcome = `HTTP ${end.fields.status}`;
+    if (aiTest) outcome = aiTest.fields.aiTestOK ? "测试通过" : aiTest.fields.aiRequested ? "测试失败" : "未调用";
+    else if (steps.some((row) => row.event === "request.canceled")) outcome = "已取消";
+    else if (end?.fields?.status >= 400) outcome = singleFailure || `HTTP ${end.fields.status}`;
+    else if (steps.some((row) => row.event === "media.link")) outcome = "已返回链接";
+    else if (missingTitle) outcome = "资料不足";
+    else if (noMatch) outcome = partial ? "部分失败 · 未匹配" : "未匹配";
+    else if (comments === 0 && querySteps.some((row) => row.event === "aggregate.cache.hit")) outcome = "缓存为空";
     else if (typeof comments === "number") outcome = `${partial ? "部分失败 · " : ""}${number.format(comments)} 条弹幕`;
     else if (probe && last.event !== "probe.start") {
       const messages = { error: "测试失败", unmatched: "未匹配", matched: "读取中" };
@@ -108,9 +139,9 @@ function groupEntries(rows) {
       const size = encoded?.fields?.resultCount;
       outcome = typeof size === "number" ? `${size} 项结果` : `HTTP ${end.fields?.status}`;
     } else if (!playing && !system && first.event === "request.start") outcome = "处理中";
-    const warning = end?.fields?.status >= 400 || isWarning(last) || partial;
-    const state = warning ? "warning" : comments > 0 ? "success" : "muted";
-    return { id, steps, fields, at: first.at, kind, title, outcome, end, playing, system, state };
+    const warning = end?.fields?.status >= 400 || isWarning(last) || partial || missingTitle || noMatch;
+    const state = warning ? "warning" : comments > 0 || aiTest?.fields.aiTestOK ? "success" : "muted";
+    return { id, steps, fields, at: first.at, kind, title, outcome, end, playing, system, state, aiCalled };
   }).reverse().sort((a, b) => Date.parse(b.at) - Date.parse(a.at));
 
   for (const activity of activities) {
@@ -130,7 +161,8 @@ function groupEntries(rows) {
 }
 
 function isWarning(row) {
-  return /error|failed|missing|unmatched|unauthorized|invalid|denied/.test(row.event) || row.fields?.status >= 400;
+  return /error|failed|missing|unmatched|unauthorized|invalid|denied/.test(row.event) || row.fields?.status >= 400 ||
+    (row.event === "ai.test" && !row.fields?.aiTestOK);
 }
 
 function element(tag, className, content) {
@@ -153,20 +185,51 @@ function duration(ms) {
 
 function sourceResults(steps, finished) {
   const results = new Map();
+  const stopped = steps.find((row) => row.event === "aggregate.progressive.stopped");
+  // A source can be cancelled while still queued, before its first match log.
+  if (stopped) {
+    for (let ordinal = 1; ordinal <= stopped.fields.sourceCount; ordinal++) {
+      results.set(ordinal, {ordinal, label: "等待中", state: "muted", notes: []});
+    }
+  }
   for (const {event, fields = {}, message} of steps) {
     const ordinal = fields.sourceOrdinal;
     if (!Number.isInteger(ordinal) || ordinal < 1 ||
         !/^(aggregate\.(fallback|match|comments|source)\.|source\.comments\.sampled$|probe\.|compat\.source\.)/.test(event)) continue;
     if (!results.has(ordinal)) results.set(ordinal, {ordinal, label: "等待中", state: "muted", notes: []});
     const item = results.get(ordinal);
+    if (fields.sourceLabel) item.name = fields.sourceLabel;
     const count = fields.commentCount;
+    if (Number.isFinite(fields.queueMs)) item.queueTime = (item.queueTime || 0) + fields.queueMs;
+    if (Number.isFinite(fields.matchMs)) item.matchTime = fields.matchMs;
+    if (event === "aggregate.comments.result" || event === "aggregate.comments.error" || Number.isFinite(fields.readMs)) {
+      item.read = fields;
+      item.readTime = fields.readMs ?? fields.elapsedMs;
+    }
     switch (event) {
     case "aggregate.match.started":
       item.label = "正在匹配";
       break;
     case "aggregate.match.result":
       item.label = fields.matched ? "已匹配" : "未匹配";
-      item.matchTime = fields.elapsedMs;
+      item.matchTime = (item.matchTime || 0) + fields.elapsedMs;
+      if (fields.matchMethod === "AI 别名") {
+        const issue = fields.matchCalls?.[0]?.issue;
+        item.notes = issue ? [`目录未找到${issue}正片`, fields.matched ? "已通过 AI 别名核实" : "AI 别名补查 1 次"]
+          : [`常规查询 ${item.attempts || 1} 次，AI 别名补查 1 次`];
+        if (!fields.matched && fields.reason) item.notes.push(fields.reason);
+      } else if (fields.matched && fields.matchCalls?.at(-1)?.basis?.includes("期")) {
+        item.notes.push(fields.matchCalls.at(-1).basis);
+      } else if (fields.matched && fields.matchMethod && (fields.attempts > 1 || fields.preferredMatch)) {
+        const alias = fields.matchedTitle ? `《${fields.matchedTitle}》` : "";
+        item.notes.push(fields.preferredMatch
+          ? `沿用${fields.matchMethod}${alias}，一次匹配成功`
+          : `第 ${fields.attempts} 次通过${fields.matchMethod}${alias}匹配`);
+      } else if (!fields.matched) {
+        item.attempts = fields.attempts;
+        if (fields.attempts > 1) item.notes.push(`已尝试 ${fields.attempts} 次`);
+        if (fields.reason) item.notes.push(fields.reason);
+      }
       break;
     case "aggregate.comments.started":
     case "probe.matched":
@@ -177,7 +240,8 @@ function sourceResults(steps, finished) {
     case "probe.empty":
       item.label = count > 0 ? `${number.format(count)} 条弹幕` : "无弹幕";
       item.state = count > 0 ? "success" : "muted";
-      item.readTime = fields.elapsedMs;
+      if (count === 0) item.notes.push("已匹配分集，来源返回了空列表");
+      if (fields.invalidCommentCount) item.notes.push(`已跳过 ${number.format(fields.invalidCommentCount)} 条无效弹幕`);
       break;
     case "aggregate.fallback.selected":
       item.notes.push("已采用");
@@ -191,14 +255,24 @@ function sourceResults(steps, finished) {
         : event === "aggregate.match.error" ? "匹配失败" : event === "aggregate.comments.error" ? "读取失败" : "查询失败";
       item.state = "warning";
       item.failure = fields.error || fields.reason || message;
-      item.readTime = fields.elapsedMs;
+      if (event === "aggregate.match.error") {
+        item.matchTime = (item.matchTime || 0) + fields.elapsedMs;
+        if (fields.matchMethod === "AI 别名") item.notes = [`常规查询 ${item.attempts || 1} 次，AI 别名补查失败`];
+      }
+      if (event === "aggregate.source.skipped") item.queueTime = fields.elapsedMs;
+      if (event === "compat.source.failed") item.readTime = fields.elapsedMs;
+      if (item.read && fields.failure === "等待响应超时") {
+        item.failure = "已匹配分集，等待弹幕源返回响应头超时。请检查上游的弹幕获取日志。";
+      } else if (fields.failure === "上游限流") {
+        item.failure = "弹幕源返回 HTTP 429，请检查来源的请求频率限制。";
+      }
       break;
     case "source.comments.sampled":
       item.notes.push(`从 ${number.format(fields.upstreamCommentCount)} 条抽样`);
       break;
     case "probe.unmatched":
       item.label = "未匹配";
-      item.readTime = fields.elapsedMs;
+      item.matchTime = fields.matchMs ?? fields.elapsedMs;
       break;
     case "compat.source.ok":
       item.label = `${number.format(fields.resultCount)} 项结果`;
@@ -208,7 +282,66 @@ function sourceResults(steps, finished) {
   }
   return [...results.values()].sort((a, b) => a.ordinal - b.ordinal).map((item) =>
     finished && ["等待中", "正在匹配", "已匹配", "正在读取"].includes(item.label)
-      ? {...item, label: "未完成", state: "warning"} : item);
+      ? {...item, unfinished: true, label: stopped ? "已停止" : "未完成", state: stopped ? "muted" : "warning"} : item);
+}
+
+function sourceTimings(item) {
+  const {read, matchTime, queueTime} = item;
+  if (!read && !Number.isFinite(matchTime) && !Number.isFinite(queueTime)) return null;
+  const parts = [
+    ["排队", queueTime > 0 ? queueTime : null],
+    ["匹配", matchTime],
+    ["连接与发送", read?.sendMs > 0 ? read.sendMs : null],
+    ["等待响应", read?.waitHeadersMs],
+    ["连接与等待", read?.untilHeadersMs],
+    ["下载", read?.downloadMs],
+    ["解析", read?.parseMs],
+  ].filter(([, value]) => Number.isFinite(value));
+  if (!parts.length) return null;
+  const times = element("div", "log-source-times");
+  const longest = Math.max(...parts.map(([, value]) => value));
+  for (const [label, ms] of parts) {
+    const part = element("span", "");
+    if (ms === longest && ms >= 1000) part.className = "log-time-longest";
+    part.append(document.createTextNode(label + " "), element("strong", "", duration(ms)));
+    times.append(part);
+  }
+  return times;
+}
+
+// Use the decision captured during playback. The current switch may
+// have changed, or this viewer may be sharing another viewer's request.
+function aiSummary(steps, shared) {
+  const test = steps.find((row) => row.event === "ai.test")?.fields;
+  const ai = steps.findLast((row) => row.event.startsWith("aggregate.ai."));
+  const ended = steps.some((row) => ["aggregate.completed", "aggregate.failed", "aggregate.canceled"].includes(row.event));
+  const early = steps.find((row) => ["media.metadata_missing", "media.item_missing", "media.item_error",
+    "media.playback_missing", "media.no_sources", "media.link"].includes(row.event));
+  if (!ai && !test && !early) return null;
+  const requested = test ? test.aiRequested : !!ai && ai.event !== "aggregate.ai.skipped";
+  const http = test?.aiHTTP ?? ai?.fields?.aiHTTP;
+  const ms = test?.elapsedMs ?? ai?.fields?.elapsedMs;
+  const elapsed = requested && (ms === 0 ? "不足 1 毫秒" : duration(ms));
+  const verifiedCall = steps.find((row) => row.event === "aggregate.match.result" &&
+    row.fields?.matchMethod === "AI 别名" && row.fields.matched)?.fields?.matchCalls?.[0];
+  const verified = verifiedCall?.name;
+  let text = test?.outcome || ai?.fields?.reason;
+  if (ai?.event === "aggregate.ai.started") text = "正在等待模型回复";
+  else if (verified && verifiedCall.issue) text = `已用别名《${verified.replace(/ S\d+E\d+\.mkv$/i, "")}》核实${verifiedCall.issue}正片`;
+  else if (verified) text = "AI 别名已核实 · " + verified.replace(/\.mkv$/i, "");
+  else if (!ai && early) text = early.event === "media.link" ? "本次只返回链接，等待播放器请求 XML" : early.message;
+  else if (!text) text = ended ? "AI 提供的别名未通过来源核验" : "正在向弹幕源核验 AI 别名";
+  const verdict = element("div", "log-ai-summary");
+  verdict.dataset.state = !requested ? "muted" : verified || test?.aiTestOK ? "success"
+    : test || ai?.event === "aggregate.ai.result" && (ai.fields?.reason || ended) ? "warning" : "pending";
+  const label = !requested ? "未调用 AI" : shared ? "共用 1 次 AI 请求"
+    : http === 0 ? "已尝试请求 AI" : "已请求 AI 1 次";
+  verdict.append(element("strong", "log-ai-status", label), element("span", "log-ai-detail", text));
+  if (elapsed) {
+    const result = http === 0 ? "模型未响应" : http === 200 ? "模型 HTTP 200" : "";
+    verdict.append(element("span", "log-ai-time", [result, elapsed].filter(Boolean).join(" · ")));
+  }
+  return verdict;
 }
 
 function requestBody(activity, timelineOpen) {
@@ -224,7 +357,7 @@ function requestBody(activity, timelineOpen) {
   const probeEnd = steps.findLast((row) => /^probe\.(ok|empty|unmatched|error)$/.test(row.event));
   const cacheWrite = events.get("aggregate.cache.write")?.fields;
   const mode = sourceSteps.find((row) => row.event === "aggregate.started" || row.event === "aggregate.completed")?.fields?.mode;
-  const elapsed = end?.fields?.elapsedMs ?? probeEnd?.fields?.elapsedMs;
+  const elapsed = end?.fields?.elapsedMs ?? events.get("request.canceled")?.fields?.elapsedMs ?? probeEnd?.fields?.elapsedMs;
   const skipped = sourceSteps.findLast((row) => row.event === "aggregate.fallback.selected")?.fields?.skippedSourceCount;
   const cache = events.has("aggregate.cache.hit") ? "命中缓存"
     : events.has("aggregate.cache.disabled") ? "已关闭"
@@ -232,10 +365,11 @@ function requestBody(activity, timelineOpen) {
         : events.has("aggregate.cache.skipped") ? "结果未缓存"
           : !shared && events.has("aggregate.cache.miss") ? "未命中缓存" : "";
   for (const [label, value] of [
-    ["响应", end?.fields?.status && `HTTP ${end.fields.status}`],
+    [fields.entry === "媒体服务器弹幕" ? "播放器响应" : "响应", end?.fields?.status && `HTTP ${end.fields.status}`],
     ["耗时", duration(elapsed)],
     ["策略", Object.hasOwn(modeLabels, mode) ? modeLabels[mode] : ""],
     ["查询", shared && "共用同片查询"],
+    ["片名来源", fields.titleSource],
     ["缓存", cache],
     ["来源", steps[0].event === "plugin.start" && Number.isInteger(fields.sourceCount) && `${fields.sourceCount} 个已配置`],
   ]) {
@@ -245,6 +379,9 @@ function requestBody(activity, timelineOpen) {
     facts.append(fact);
   }
   if (facts.childElementCount) body.append(facts);
+
+  const ai = aiSummary(sourceSteps, !!owner);
+  if (ai) body.append(ai);
 
   if (shared) {
     if (owner) {
@@ -261,19 +398,24 @@ function requestBody(activity, timelineOpen) {
 
   const aggregateFinished = sourceSteps.some((row) => row.event === "aggregate.completed" || row.event === "aggregate.failed");
   const requestFinished = !owner && mode !== "progressive" && (end || probeEnd);
-  const sources = sourceResults(sourceSteps, Boolean(aggregateFinished || requestFinished));
+  const aborted = sourceSteps.some((row) => row.event === "aggregate.canceled");
+  const sources = aborted ? [] : sourceResults(sourceSteps, Boolean(aggregateFinished || requestFinished));
   if (sources.length) {
     const list = element("ul", "log-source-results");
     list.setAttribute("aria-label", "弹幕来源结果");
-    const durations = sources.map(({matchTime, readTime}) => {
-      const times = [matchTime, readTime].filter(Number.isFinite);
+    const durations = sources.map(({queueTime, matchTime, readTime, unfinished}) => {
+      // A canceled source may have logged only its queue wait (often 0 ms).
+      if (unfinished) return null;
+      const times = [queueTime, matchTime, readTime].filter(Number.isFinite);
       return times.length ? times.reduce((total, ms) => total + ms, 0) : null;
     });
     const longest = Math.max(...durations);
     const compare = longest > 0 && durations.filter(Number.isFinite).length > 1;
     for (const [index, item] of sources.entries()) {
       const row = element("li", "log-source-result");
-      row.append(element("span", "log-source-name", `来源 ${item.ordinal}`));
+      const identity = element("span", "log-source-name", `来源 ${item.ordinal}`);
+      if (item.name) identity.append(element("strong", "", item.name));
+      row.append(identity);
       const status = element("span", "log-source-state", item.label);
       status.dataset.state = item.state;
       row.append(status);
@@ -285,25 +427,38 @@ function requestBody(activity, timelineOpen) {
           meter.setAttribute("aria-hidden", "true");
           meter.max = longest;
           meter.value = elapsed;
-          meter.title = "匹配和读取用时，按本次最慢的来源对比";
+          meter.title = "排队、匹配和读取用时，按本次最慢的来源对比";
           row.append(meter);
         }
         row.append(element("span", "log-source-time", duration(elapsed)));
       }
       const detail = [item.failure, ...item.notes].filter(Boolean).join(" · ");
       if (detail) row.append(element("small", "log-source-note", detail));
+      if (!item.unfinished && (sources.length === 1 || item.failure)) {
+        const times = sourceTimings(item);
+        if (times) row.append(times);
+      }
       list.append(row);
     }
     const heading = element("h4", "log-source-heading", owner ? "共用查询的来源结果" : "来源结果");
-    if (compare) heading.append(element("span", "detail-status", "匹配与读取耗时"));
+    if (compare) heading.append(element("span", "detail-status", "含排队、匹配与读取"));
     body.append(heading, list);
   }
+  const completed = sourceSteps.findLast((row) => row.event === "aggregate.completed")?.fields;
+  const returned = steps.findLast((row) => resultEvents.has(row.event))?.fields?.commentCount;
+  if (completed?.deduplicatedCommentCount > returned && returned === completed.commentCount) {
+    body.append(element("p", "log-request-note",
+      `去重后有 ${number.format(completed.deduplicatedCommentCount)} 条弹幕，按上限等间隔保留 ${number.format(returned)} 条，覆盖整集。`));
+  }
   const sourceFailure = sources.some((item) => item.state === "warning");
-  const warning = !shared && !sourceFailure && steps.findLast((row) => row.event !== "request.end" && isWarning(row));
+  const warning = !shared && !sourceFailure && !ai && steps.findLast((row) => row.event !== "request.end" && isWarning(row));
   const pending = sourceSteps.findLast((row) => row.event === "aggregate.failed")?.fields?.unfinishedSourceCount;
-  const note = skipped > 0 ? `已跳过 ${skipped} 个后续来源`
+  const stopped = sourceSteps.findLast((row) => row.event === "aggregate.progressive.stopped")?.fields?.stoppedSourceCount;
+  const note = aborted ? "没有其他用户等待，本次上游查询已停止。"
+    : skipped > 0 ? `已跳过 ${skipped} 个后续来源`
+    : stopped > 0 ? `已返回弹幕，停止等待其余 ${stopped} 个来源`
     : pending > 0 ? `${pending} 个来源未在请求时限内完成`
-      : warning?.message;
+      : warning?.message || (!ai && events.get("media.link")?.message);
   if (note) {
     const line = element("p", "log-request-note", note);
     if (pending > 0 || warning) line.dataset.state = "warning";
@@ -337,6 +492,13 @@ function activitySteps(activity) {
     content.append(element("p", "entry-message", row.message));
     const details = formattedFields(row.fields, timelineOmissions);
     if (details) content.append(element("p", "entry-details", details));
+    for (const call of row.fields?.matchCalls || []) {
+      const lookup = call.catalog ? `GET /search/episodes · ${call.name || "片名已隐藏"} · 分集目录${call.issue ? " · 核对" + call.issue : ""}`
+        : call.filter ? `GET /search/episodes · ${call.name || "片名已隐藏"} · episode=${call.filter}`
+        : `POST /match · ${call.name || "片名已隐藏"}`;
+      const status = [call.catalogSummary, call.outcome, call.basis, duration(call.elapsedMs)].filter(Boolean).join(" · ");
+      content.append(element("p", "entry-lookup", `${lookup} · ${status}`));
+    }
     item.append(logTime(row.at, "entry-meta"), content);
     steps.append(item);
   }
@@ -445,7 +607,7 @@ function activityItem(group, active) {
   description.append(element("strong", "", group.title));
   button.title = group.title;
   const context = [group.mediaLabel, group.activities.length > 1 ? `${number.format(group.activities.length)} 条活动` : group.title !== kind && kind,
-    fields.client].filter(Boolean).join(" · ");
+    fields.client, group.primary.aiCalled && "AI 补查"].filter(Boolean).join(" · ");
   if (context) description.append(element("small", "log-meta", context));
   const meta = element("span", "log-activity-meta");
   if (outcome) meta.append(logOutcome(group.primary));
@@ -482,7 +644,7 @@ function renderDetail(activity, group) {
     const select = element("select");
     select.id = "log-related-entry";
     for (const item of group.activities) {
-      const label = [time.format(new Date(item.at)), item.kind, item.outcome, `#${item.id}`].filter(Boolean).join(" · ");
+      const label = [time.format(new Date(item.at)), item.kind, item.aiCalled && "AI 补查", item.outcome, `#${item.id}`].filter(Boolean).join(" · ");
       select.append(new Option(label, item.id));
     }
     select.value = activity.id;
@@ -523,6 +685,8 @@ function renderLogs({resetHistory = false} = {}) {
   }
   if (logWorkspace.hidden) return;
 
+  // An automatic selection of the only (system) group should not hide
+  // the first real playback after an AI test. Preserve explicit selections.
   const selectedUser = userGroups.find((user) => user.key === selectedUserKey);
   const currentUser = selectedUser || userGroups[0];
   if (selectedUserKey && !selectedUser) {
@@ -531,7 +695,8 @@ function renderLogs({resetHistory = false} = {}) {
     historySearch.value = "";
     historyIssues.checked = false;
   }
-  selectedUserKey = currentUser.key;
+  selectedUserKey = currentUser.key === "system" && userGroups.length === 1 &&
+    !selectedRequestID && !historyPage && !historySearch.value && !historyIssues.checked ? "" : currentUser.key;
   const groups = groupedHistory(currentUser.activities);
   const selectedIndex = groups.findIndex((group) => group.activities.some((item) => item.id === selectedRequestID));
   const pageCount = Math.max(1, Math.ceil(groups.length / historyPageSize));
@@ -656,6 +821,7 @@ function renderSnapshot(snapshot) {
   const labels = snapshot.sourceLabels || [];
   const signature = JSON.stringify(labels);
   if (sourceCount !== snapshot.sourceCount || sourceOptions !== signature) {
+    clearProbe();
     sourceCount = snapshot.sourceCount;
     sourceOptions = signature;
     const currentSource = Number(source.value);
@@ -669,12 +835,14 @@ function renderSnapshot(snapshot) {
   }
   source.disabled = run.disabled = !sourceCount || testing;
   probeLog.hidden = !entries.some((row) => row.requestId === probeRequest);
-  get("api-status").textContent = snapshot.apiEnabled ? "已配置密钥" : "未配置密钥";
+  get("api-status").textContent = snapshot.apiEnabled ? "已配置密钥。" : "尚未配置密钥。";
   const hint = get("probe-hint");
-  hint.hidden = sourceCount > 0;
-  hint.textContent = sourceCount ? "" : "请先添加并保存弹幕来源。";
+  hint.hidden = false;
+  hint.textContent = !sourceCount ? "请先添加并保存弹幕来源。"
+    : snapshot.aiTitleEnabled ? "AI 别名已开启。单源测试只查弹幕源，不调用模型。请在页面顶部点「测试 AI」检查模型。"
+      : "AI 别名已关闭。可在页面顶部「AI 配置」中开启，仅用于播放时的片名补查。";
   get("probe-form").hidden = !sourceCount;
-  document.dispatchEvent(new CustomEvent("danmaku-diagnostic-snapshot", {detail: {entries}}));
+  document.dispatchEvent(new CustomEvent("danmaku-diagnostic-snapshot", {detail: {entries, aiRevision: snapshot.aiRevision}}));
 }
 
 async function getJSON(endpoint, options) {
@@ -748,10 +916,34 @@ function reload() {
 }
 
 document.addEventListener("danmaku-refresh-diagnostics", reload);
-document.addEventListener("source-settings-saved", async () => {
+async function settingsSaved() {
   if (waiting) await waiting;
   await reload();
+}
+document.addEventListener("source-settings-saved", () => {
+  clearProbe();
+  settingsSaved();
 });
+document.addEventListener("ai-settings-saved", settingsSaved);
+
+function clearProbe() {
+  probeRevision++;
+  probeRequest = "";
+  probeLog.hidden = result.hidden = true;
+  result.textContent = "";
+}
+
+function showProbeFeedback(revision) {
+  if (revision !== probeRevision || probePanel.hidden || result.hidden) return;
+  const box = probePanel.getBoundingClientRect();
+  // A slow test must not pull someone back from the logs or the settings.
+  if (box.top >= innerHeight || box.bottom <= 0) return;
+  const feedback = result.parentElement;
+  if (feedback.getBoundingClientRect().bottom > innerHeight) feedback.scrollIntoView({block: "nearest"});
+}
+
+source.addEventListener("change", clearProbe);
+probeTitle.addEventListener("input", clearProbe);
 probeLog.addEventListener("click", () => openRequest(probeRequest));
 get("probe-form").addEventListener("submit", async (event) => {
   event.preventDefault();
@@ -760,28 +952,35 @@ get("probe-form").addEventListener("submit", async (event) => {
   testing = true;
   source.disabled = run.disabled = true;
   run.textContent = "测试中…";
-  result.hidden = true;
-  probeRequest = "";
-  probeLog.hidden = true;
+  clearProbe();
+  const revision = probeRevision;
+  const label = source.selectedOptions[0]?.textContent || "";
   try {
     const data = await getJSON("./probe", {
       method: "POST",
       headers: {"Content-Type": "application/json", "X-Nova-CSRF": csrfToken()},
-      body: JSON.stringify({sourceOrdinal: ordinal, fileName: get("probe-title-input").value.trim()}),
+      body: JSON.stringify({sourceOrdinal: ordinal, fileName: probeTitle.value.trim()}),
     });
-    result.textContent = `来源 ${ordinal} · ${data.message}${data.commentCount ? ` 共 ${data.commentCount} 条。` : ""} 请求 #${data.requestId}`;
+    if (revision !== probeRevision) return;
+    const identity = label.startsWith(ordinal + ". ") ? "来源 " + label : "来源 " + ordinal;
+    result.textContent = `${identity} · ${data.message}${data.commentCount ? ` 共 ${data.commentCount} 条。` : ""} 请求 #${data.requestId}`;
     result.dataset.state = data.outcome === "ok" ? "success" : "warning";
     probeRequest = data.requestId;
   } catch (failure) {
+    if (revision !== probeRevision) return;
     result.textContent = failure.message;
     result.dataset.state = "warning";
   } finally {
     testing = false;
     source.disabled = run.disabled = !Number(source.value);
     run.textContent = "测试弹幕源";
-    result.hidden = false;
+    if (revision === probeRevision) {
+      result.hidden = false;
+      showProbeFeedback(revision);
+    }
     if (waiting) await waiting;
     await reload();
+    showProbeFeedback(revision);
   }
 });
 
