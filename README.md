@@ -1,8 +1,17 @@
 # 弹幕聚合
 
-弹幕聚合把 NovaEmby 的多个弹幕源收在一处。插件按电影名称和年份，或剧名、季号与集号匹配弹幕，缓存结果，再通过 NovaEmby 提供给播放器。
+弹幕聚合把 NovaEmby 的多个弹幕源收在一处。插件按电影名称和年份，或剧名、季号与集号匹配弹幕，再通过 NovaEmby 提供给播放器。弹幕缓存可关闭。
 
-> 最新正式版为 [**0.1.25**](https://github.com/484198xx/novaemby-danmaku-aggregate/releases/tag/danmaku-aggregate-v0.1.25)。从源码构建正式版时，请使用 [0.1.25 标签](https://github.com/484198xx/novaemby-danmaku-aggregate/tree/danmaku-aggregate-v0.1.25)。主分支对应 0.2.1 开发版。
+> **最新正式版 0.1.33** · [下载 danmaku-aggregate-0.1.33.zip](https://github.com/484198xx/novaemby-danmaku-aggregate/releases/download/danmaku-aggregate-v0.1.33/danmaku-aggregate-0.1.33.zip) · [发布说明](https://github.com/484198xx/novaemby-danmaku-aggregate/releases/tag/danmaku-aggregate-v0.1.33)
+>
+> 主分支保留 0.2.1 开发版。构建正式版请使用 [0.1.33 标签](https://github.com/484198xx/novaemby-danmaku-aggregate/tree/danmaku-aggregate-v0.1.33)，详细设置见[正式版使用说明](https://github.com/484198xx/novaemby-danmaku-aggregate/blob/danmaku-aggregate-v0.1.33/README.md)。
+
+## 0.1.33 更新日志
+
+- **自动接入**。Hills、SenPlayer、Rex、CapyPlayer 和 WWPlayer 支持免填弹幕 API。管理员配好来源后，登录媒体库并打开播放器的弹幕开关即可。
+- **片名与期号**。支持繁简转换和中外文别名。综艺匹配不到时，可按媒体库明确标注的期号查分集目录，排除预告、花絮和错误分段。
+- **AI 别名补查**。默认关闭。可接入自建或兼容 Chat Completions 的服务，仅用于建议片名。每次共用查询最多请求模型一次，服务商可能收费。
+- **播放与诊断**。改善关闭缓存时的并发播放和快速聚合，空结果不写缓存。请求日志分开显示播放器响应、各来源耗时和模型调用情况。
 
 ## 0.1.25 更新日志
 
@@ -47,9 +56,9 @@
 
 ## 安装和配置
 
-1. 在已激活插件功能的 NovaEmby 0.17.48 或更新版本中打开「插件 → 上传安装」，上传 [`danmaku-aggregate-0.1.25.zip`](https://github.com/484198xx/novaemby-danmaku-aggregate/releases/download/danmaku-aggregate-v0.1.25/danmaku-aggregate-0.1.25.zip) 并启用。ZIP 内含 Linux amd64 和 arm64 两种入口。已有 0.1.4 或更早版本时，先完成下面的升级步骤。
+1. 在已激活插件功能的 NovaEmby 0.17.48 或更新版本中打开「插件 → 上传安装」，上传 [`danmaku-aggregate-0.1.33.zip`](https://github.com/484198xx/novaemby-danmaku-aggregate/releases/download/danmaku-aggregate-v0.1.33/danmaku-aggregate-0.1.33.zip) 并启用。ZIP 内含 Linux amd64 和 arm64 两种入口。已有 0.1.4 或更早版本时，先完成下面的升级步骤。
 2. 打开左侧「插件 → 弹幕播放诊断」，在「弹幕来源」逐个添加公益或自建的弹弹play兼容 API。名称可选，地址请保留上游需要的路径前缀和访问码。最多配置 8 个源。
-3. 只有一个来源时直接保存。添加多个来源后，选择「合并去重」「快速聚合」或「按优先级回退」，再点击「保存配置」。回退模式从上到下寻找第一个有弹幕的源。
+3. 只有一个来源时直接保存。添加多个来源后，选择「合并去重」「快速聚合」或「按优先级回退」，再点击「保存来源」。回退模式从上到下寻找第一个有弹幕的源。
 
 ### 从 0.1.4 或更早版本升级
 
@@ -64,13 +73,15 @@
 
 ### 播放器从媒体服务器自动取弹幕
 
-目前已确认 **Hills、SenPlayer 和 Rex** 支持免填弹幕 API。管理员在 NovaEmby 配好弹幕源后，用户只需登录媒体库并打开播放器的弹幕开关，播放有匹配弹幕的影片即可显示。其他播放器要实现同样的效果，需要播放器在开播时使用媒体服务器地址、已有登录凭据和影片 ID 主动读取弹幕。
+目前 **Hills、SenPlayer、Rex、CapyPlayer 和 WWPlayer** 支持免填弹幕 API。管理员在 NovaEmby 配好弹幕源后，用户登录媒体库、打开播放器的弹幕开关，即可在匹配到正片且来源有弹幕时看到弹幕。请使用支持从媒体服务器取弹幕的播放器版本。
+
+其他播放器要实现同样的效果，需要在播放时使用媒体服务器地址、已有登录凭据和影片 ID 主动请求弹幕，并渲染返回的内容。
 
 Hills Windows 请求 `GET /emby/api/danmu/{id}?option=GetJsonById`，插件返回按来源分组的 Emby 弹幕 JSON。`GET /api/danmu/{id}/raw` 返回 B 站格式的 XML，可供其他播放器接入。普通用户的媒体读取会使用 NovaEmby 播放事件确认用户和媒体的关联。管理员登录后可直接按条目请求。[Hills 官方下载](https://hills.im/zh-hans/) · [Emby 弹幕 JSON 参考](https://github.com/fengymi/emby-plugin-danmu/blob/main/Emby.Plugin.Danmu/Core/Controllers/DanmuController.cs#L83-L124)
 
 ### 播放器手动接入（选填）
 
-支持「弹弹play 兼容 API」的播放器（如 Yamby / Entryway、WWPlayer）可在「弹幕来源」或「自定义弹幕 API」添加一次聚合地址，再打开弹幕开关。之后增删或更换上游源只需修改 NovaEmby 插件设置。
+支持「弹弹play 兼容 API」的播放器（如 Yamby / Entryway）可在「弹幕来源」或「自定义弹幕 API」添加一次聚合地址，再打开弹幕开关。之后增删或更换上游源只需修改 NovaEmby 插件设置。
 
 在插件设置中填写「播放器手动接入密钥」，再把以下地址填入播放器的「自定义弹幕 API」。把服务器地址和密钥替换为你的实际值。
 
@@ -96,7 +107,7 @@ Yamby Android 可在「设置 → 弹幕 → Danmaku API」添加上面的地址
 
 如果 NovaEmby 的「未实现接口」统计有记录，先对照最后触发时间和本次升级后的诊断日志。播放器诊断会关联播放前最多 12 秒内收到的同一媒体请求。展开「请求日志」可按请求编号查看 HTTP 状态、上游匹配情况和弹幕条数。命中缓存时本次播放可以直接返回弹幕，单源测试仍会独立查询上游。
 
-单源测试的一次上游 HTTP 请求最多等 12 秒。超时时，日志会区分连接阶段、等待响应头和读取响应体等情况。插件从 NovaEmby 继承代理设置。诊断页保留本次运行的最近 240 条记录，重启会清空。日志记录来源序号、步骤和结果。
+0.1.33 的单源测试共用 22 秒时限。超时时，日志会区分连接阶段、等待响应头和读取响应体等情况。插件从 NovaEmby 继承代理设置。诊断页保留本次运行的最近 240 条记录，重启会清空。日志记录来源序号、步骤和结果。
 
 ## 版本范围
 
@@ -106,7 +117,7 @@ Yamby Android 可在「设置 → 弹幕 → Danmaku API」添加上面的地址
 
 ## 从源码构建
 
-需要 Go 1.24 或更新版本。插件使用 NovaEmby 官方 Go SDK 和打包工具。
+需要 Go 1.24 或更新版本。构建 0.1.33 正式版前，请先检出上述正式版标签。插件使用 NovaEmby 官方 Go SDK 和打包工具。
 
 ~~~sh
 go test ./...
